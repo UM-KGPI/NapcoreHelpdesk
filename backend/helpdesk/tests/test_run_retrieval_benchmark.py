@@ -90,6 +90,12 @@ class HitAtKTests(SimpleTestCase):
 class RunRetrievalBenchmarkCommandTests(SimpleTestCase):
     """Integration tests for the management command against a mocked retrieval gateway."""
 
+    def setUp(self):
+        # The parse looks up which labels are function words in the database; these tests need no database.
+        patcher = patch("helpdesk.services.retrieval_gateway._alias_lexemes", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _fake_retrieve(self, question, top_k, min_score, scope, graph_rag_enabled):
         """Fake retriever: always returns the DelayedAndCancelled example as top chunk."""
         chunk = _minimal_chunk("examples/DelayedAndCancelledJourneysWithEvents.xml", score=0.9)

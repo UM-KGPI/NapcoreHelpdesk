@@ -193,6 +193,8 @@ class RefreshAllSourcesTests(TestCase):
         self.assertEqual(result["status"], "skipped")
 
 
+# The portal check has its own tests (test_datex_check.py); here it must not reach the network.
+@override_settings(DATEX_CHECK_ENABLED=False)
 class RefreshTaskAndCommandTests(TestCase):
     def test_task_returns_the_result_when_everything_is_ok(self):
         ok = {"status": "ok", "results": {"NeTEx": {"status": "ok"}}}

@@ -17,10 +17,11 @@ import json
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import posixpath
 import re
 import ssl
 import unicodedata
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from urllib import error, request
 
 from django.conf import settings
@@ -704,6 +705,16 @@ def _sentence_grounding_error(sentence: str, chunks: list[dict], inflected: bool
         else:
             return None  # No citations, no terms - skip
 
+    # A sentence that cites several blocks (a contrast between two things, each from its own block) is judged
+    # against the blocks together when SENTENCE_CHECK_UNION_ENABLED: its terms must occur somewhere in them, not
+    # each in every block. Off: each citation is judged against its own block.
+    union_text = ""
+    cited_indexes = list(dict.fromkeys(int(c) - 1 for c in found_citations if 0 < int(c) <= len(chunks)))
+    if len(cited_indexes) > 1 and getattr(settings, "SENTENCE_CHECK_UNION_ENABLED", False):
+        union_text = " ".join(
+            str(chunks[i].get("text", "")) + " " + str(chunks[i].get("sourcePath", "")) for i in cited_indexes
+        )
+
     for citation_str, segment in _citation_segments(sentence):
         idx = int(citation_str) - 1
         if idx < 0 or idx >= len(chunks):
@@ -720,7 +731,7 @@ def _sentence_grounding_error(sentence: str, chunks: list[dict], inflected: bool
 
         chunk = chunks[idx]
         # "_", "-" and spaces compare equal: "TAP TSI" names the source path tap_tsi.
-        haystack = _comparable(str(chunk.get("text", "")) + " " + str(chunk.get("sourcePath", "")))
+        haystack = _comparable(union_text or (str(chunk.get("text", "")) + " " + str(chunk.get("sourcePath", ""))))
 
         if strong_terms:
             # Strong terms present: require at least one strong match.
@@ -913,8 +924,9 @@ _RAW_FILENAME_PATTERN = re.compile(
 )
 
 # Matches file paths with directory separators (e.g., "folder/file.xml" or "path/to/file.xsd")
+# A leading ./ or ../ chain belongs to the path, so removing the path removes it too.
 _FILE_PATH_PATTERN = re.compile(
-    r"\b[A-Za-z0-9_\-./]*[/\\][A-Za-z0-9_.\-/\\]*\.(?:xml|xsd|yaml|yml|json|ttl|csv|rdf|owl)\b"
+    r"(?:\.{1,2}[/\\])*\b[A-Za-z0-9_\-./]*[/\\][A-Za-z0-9_.\-/\\]*\.(?:xml|xsd|yaml|yml|json|ttl|csv|rdf|owl)\b"
 )
 
 # Detect a trailing JSON object that some LLMs append after the prose answer,
@@ -1018,35 +1030,96 @@ def _unwrap_json_answer(text: str) -> str:
     raise LLMGenerationError("LLM JSON response contains no answer text.")
 
 
+def _normal_path(path) -> str:
+    """Lower-cased path with its . and .. segments resolved and no leading ./ or ../, for comparing paths.
+
+    Resolving the segments makes a path written with text run into it ("example.org/ns../../../xsd/a.xsd", from a
+    URL and a relative path without the space between them) compare equal to the path itself.
+    """
+    path = str(path).replace("\\", "/").lower()
+    if path:
+        path = posixpath.normpath(path)
+    return re.sub(r"^(?:\.{1,2}/)+", "", path)
+
+
+def _file_name_allowlist(chunks: list[dict] | None) -> dict:
+    """What an answer may name as a file, from the evidence chunks.
+
+    "source_basenames": basenames of the chunks' source paths.  "allowed_paths": normalised paths and
+    "text_basenames": file names that the text of a chunk itself names (for example a schemaLocation
+    target).  The strip and the validator both read this one allowlist, so the validator accepts exactly
+    what the strip keeps.
+    """
+    source_basenames: set[str] = set()
+    allowed_paths: set[str] = set()
+    text_basenames: set[str] = set()
+    for chunk in (chunks or []):
+        path = str(chunk.get("sourcePath", "") or chunk.get("source_path", ""))
+        if path:
+            source_basenames.add(path.rsplit("/", 1)[-1].lower())
+        text = str(chunk.get("text", "") or "")
+        if text:
+            for m in _FILE_PATH_PATTERN.finditer(text):
+                allowed_paths.add(_normal_path(m.group(0)))
+            for m in _RAW_FILENAME_PATTERN.finditer(text):
+                text_basenames.add(m.group(0).lower())
+    return {
+        "source_basenames": source_basenames,
+        "allowed_paths": allowed_paths,
+        "allowed_basenames": source_basenames | text_basenames,
+    }
+
+
+def _remove_unallowed_file_names(text: str, allow: dict, removed: list[str] | None = None) -> str:
+    """text without the file names and paths the allowlist does not cover; the removed ones are appended to
+    `removed`.  A removed path takes its leading ./ and ../ segments with it."""
+
+    def _replace_if_not_allowed(m: re.Match) -> str:
+        name = m.group(0).rsplit("/", 1)[-1].lower()
+        if name in allow["allowed_basenames"]:
+            return m.group(0)
+        if removed is not None:
+            removed.append(m.group(0))
+        return ""
+
+    def _replace_path_if_not_allowed(m: re.Match) -> str:
+        found = m.group(0)
+        name = found.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if _normal_path(found) in allow["allowed_paths"]:
+            return found
+        # A path in the answer is kept when its file is a source file; a path the
+        # text does not contain, with a file only the text names, is not.
+        if name in allow["source_basenames"]:
+            return found
+        if removed is not None:
+            removed.append(found)
+        return ""
+
+    text = _FILE_PATH_PATTERN.sub(_replace_path_if_not_allowed, text)
+    return _RAW_FILENAME_PATTERN.sub(_replace_if_not_allowed, text)
+
+
 def _strip_raw_filenames(answer: str, chunks: list[dict] | None = None) -> str:
     """
     Remove hallucinated file names from answer text, preserving evidence file names.
 
-    File names whose basename appears in a chunk's sourcePath are legitimate and
-    are kept in the answer.  Only file names NOT present in any evidence source
-    path are removed — these are hallucinated-but-plausible inventions.
+    File names whose basename appears in a chunk's sourcePath are legitimate, and
+    so is a file name (or path) that the text of an evidence chunk itself names,
+    for example a schemaLocation target.  Only names found in neither place are
+    removed -- these are hallucinated-but-plausible inventions.  A removed path
+    takes its leading ./ and ../ segments with it.  _validate_no_raw_filenames
+    uses the same allowlist (_file_name_allowlist).
 
     Fenced code blocks are preserved entirely.
     """
-    # Build allowlist of basenames from evidence source paths.
-    allowed_basenames: set[str] = set()
-    for chunk in (chunks or []):
-        path = str(chunk.get("sourcePath", "") or chunk.get("source_path", ""))
-        if path:
-            allowed_basenames.add(path.rsplit("/", 1)[-1].lower())
+    allow = _file_name_allowlist(chunks)
 
     # Preserve code blocks during processing.
     # findall returns tuples when pattern has groups; use finditer for full match text.
     code_block_texts: list[str] = [m.group(0) for m in FENCED_CODE_BLOCK_PATTERN.finditer(answer)]
     temp_answer = FENCED_CODE_BLOCK_PATTERN.sub("__CODE_BLOCK__", answer)
 
-    # Remove file paths (with directories) that are not in the allowlist.
-    def _replace_if_not_allowed(m: re.Match) -> str:
-        name = m.group(0).rsplit("/", 1)[-1].lower()
-        return "" if name not in allowed_basenames else m.group(0)
-
-    temp_answer = _FILE_PATH_PATTERN.sub(_replace_if_not_allowed, temp_answer)
-    temp_answer = _RAW_FILENAME_PATTERN.sub(_replace_if_not_allowed, temp_answer)
+    temp_answer = _remove_unallowed_file_names(temp_answer, allow)
 
     # Clean up excessive whitespace from removed names, preserving newlines
     # so markdown line structure (lists, paragraphs, headings) survives.
@@ -1163,23 +1236,18 @@ def _validate_no_raw_filenames(answer: str, chunks: list[dict] | None = None) ->
     """
     Reject answers that contain raw file names not present in the evidence.
 
-    File names whose basename appears in a chunk's sourcePath are legitimate —
-    they were retrieved from approved sources.  File names that are NOT in any
-    evidence source path are hallucination-prone inventions and are rejected.
+    File names whose basename appears in a chunk's sourcePath, and names or paths
+    that a chunk's text itself contains, are legitimate; the allowlist is the one
+    _strip_raw_filenames keeps (_file_name_allowlist).  Other file names are
+    hallucination-prone inventions and are rejected.
 
     Fenced code blocks are excluded — verbatim XML/JSON quoted from evidence
     may legitimately contain file names inside attributes or comments.
     """
-    # Build allowlist of basenames from evidence source paths.
-    allowed_basenames: set[str] = set()
-    for chunk in (chunks or []):
-        path = str(chunk.get("sourcePath", "") or chunk.get("source_path", ""))
-        if path:
-            allowed_basenames.add(path.rsplit("/", 1)[-1].lower())
-
+    allow = _file_name_allowlist(chunks)
     clean = FENCED_CODE_BLOCK_PATTERN.sub("", answer)
-    matches = _RAW_FILENAME_PATTERN.findall(clean)
-    hallucinated = [m for m in matches if m.lower() not in allowed_basenames]
+    hallucinated: list[str] = []
+    _remove_unallowed_file_names(clean, allow, hallucinated)
     if hallucinated:
         raise LLMGenerationError(
             f"Answer contains file name(s) {hallucinated[:4]} not found in any "
@@ -1872,7 +1940,7 @@ def _build_messages(
         # tail holds the last points of a list, so a cut dropped e.g. Art. 4(1)(c) and 4(2) of MMTIS
         # and the answer named fewer standards than the article does. NAPCORE chunks are bounded too.
         # A record served whole (services/whole_record.py) is bounded when it is joined; a cut would drop its associations.
-        limit = 0 if _is_prose_chunk(chunk) or chunk.get("wholeRecord") or chunk.get("semanticPath") or chunk.get("classCard") else max_chars_per_chunk
+        limit = 0 if _is_prose_chunk(chunk) or chunk.get("wholeRecord") or chunk.get("semanticPath") or chunk.get("classCard") or chunk.get("standardCard") else max_chars_per_chunk
         chunk_text = chunk_evidence_text(chunk, limit, focus_terms)
         context_lines.append(
             "\n".join(
@@ -2510,12 +2578,15 @@ def _checked_draft(
     target_language: str | None,
     example_fragment: str = "",
     example_check: bool = False,
+    non_answer: bool = False,
 ) -> dict:
     """One draft checked sentence by sentence: {"answer": what passed, "verdicts", "whole": the reason a check of the
     whole answer failed or None, "tooLittle"}.
 
     The language is checked on the draft; the citation range, raw file names, specificity and (example_check) the
     example output on what remains after the failed sentences are removed, since that is what would be served.
+    non_answer: the draft says itself that the evidence does not answer the question (evidence_answers_question
+    false). Saying so needs no identifier, so the specificity check is skipped; the caller serves it as a refusal.
     """
     try:
         _validate_answer_language(answer=answer, question=question, target_language=target_language)
@@ -2527,7 +2598,8 @@ def _checked_draft(
     try:
         _validate_citations_to_chunks(answer=kept, chunks=chunks)
         _validate_no_raw_filenames(answer=kept, chunks=chunks)
-        _validate_answer_has_specificity(answer=kept)
+        if not non_answer:
+            _validate_answer_has_specificity(answer=kept)
         if example_check:
             _validate_grounded_example_output(
                 question=question, answer=kept, chunks=chunks, shown_fragment=example_fragment
@@ -2639,10 +2711,12 @@ def _answer_checked_by_sentence(
     example_check: bool,
     with_example: bool,
     legislation: bool,
+    verdict: Callable[[], bool | None] | None = None,
 ) -> Generator[tuple[str, str], None, dict]:
     """The answer of the sentence check: the first draft, and one rewrite only when it needs one.
 
-    draft(messages, first) returns a post-processed draft. Yields ("status", "retrying") before a rewrite. Returns
+    draft(messages, first) returns a post-processed draft; verdict(), called right after it, returns that draft's own
+    evidence_answers_question (see _checked_draft's non_answer). Yields ("status", "retrying") before a rewrite. Returns
     {"answer", "rejected_answer", "rejection_reason", "record", "note", "refused", "empty"}: "note" when sentences
     of the served draft were removed after the rewrite (a visible note follows), "refused" when no draft has a
     confirmed sentence left (the refusal for insufficient evidence is served), "empty" when an example's text has
@@ -2653,7 +2727,14 @@ def _answer_checked_by_sentence(
 
     def check(text: str) -> dict:
         return _checked_draft(
-            text, chunks, inflected, question, target_language, example_fragment=example_fragment, example_check=example_check
+            text,
+            chunks,
+            inflected,
+            question,
+            target_language,
+            example_fragment=example_fragment,
+            example_check=example_check,
+            non_answer=verdict is not None and verdict() is False,
         )
 
     try:
@@ -2836,6 +2917,8 @@ def _rendering_instruction(language: str, question: str) -> str:
         "- Keep unchanged: text in backticks, XML tags, element, attribute and class names, identifiers, file "
         "names, URLs, every number as written, and the names of standards, acts and organisations.\n"
         "- Keep the markdown inside a line, such as bold.\n"
+        "- A citation mark like [E1] is not text: keep each one exactly as written, in the same order, at the "
+        "place in the sentence where its English words stand (for example after the translated words it follows).\n"
         f"- Write natural, grammatical {language}."
     )
 
@@ -2861,7 +2944,7 @@ def _pieces(masked: str) -> tuple[list[dict], str]:
     """The answer cut into pieces without their marks: [{"text", "marks", "paragraph", "before", "moved"}], and the
     text after the last piece. "before" is the layout between the previous piece and this one (spaces, line
     breaks, list and heading markers, code placeholders), kept by the code. "moved" counts the marks that stood in
-    the middle of the piece."""
+    the middle of the piece; "marked" is the text with those marks left where they stood, and "inner" are they."""
     pieces: list[dict] = []
     pending = ""
     for paragraph_no, paragraph in enumerate(re.split(r"\n[ \t]*\n", masked)):
@@ -2886,10 +2969,19 @@ def _pieces(masked: str) -> tuple[list[dict], str]:
                     pending += lead
                     continue
                 marks = [m.group(0).strip() for m in _MARK.finditer(chunk)]
-                moved = sum(1 for m in _MARK.finditer(chunk) if not _MARK_END_TAIL.match(_MARK.sub("", chunk[m.end():])))
+                inner: list[str] = []
+
+                def keep_inner(match: re.Match, chunk=chunk, inner=inner) -> str:
+                    if _MARK_END_TAIL.match(_MARK.sub("", chunk[match.end():])):
+                        return ""
+                    inner.append(match.group(0).strip())
+                    return " " + match.group(0).strip()
+
+                marked = _MARK.sub(keep_inner, chunk).strip()
                 text = _MARK.sub("", chunk).strip()
                 pieces.append(
-                    {"text": text, "marks": marks, "paragraph": paragraph_no, "before": pending + lead, "moved": moved}
+                    {"text": text, "marks": marks, "paragraph": paragraph_no, "before": pending + lead,
+                     "moved": len(inner), "marked": marked, "inner": inner}
                 )
                 pending = ""
     return pieces, pending
@@ -2898,10 +2990,42 @@ def _pieces(masked: str) -> tuple[list[dict], str]:
 def _with_marks(text: str, marks: list[str]) -> str:
     """The marks at the end of the text, before its closing punctuation."""
     if not marks:
-        return text
+        return _collapsed(text)
     tail = _PIECE_TAIL.search(text.rstrip()).group(0)
     body = text.rstrip()[: len(text.rstrip()) - len(tail)]
-    return f"{body} {' '.join(marks)}{tail.strip()}"
+    return _collapsed(f"{body} {' '.join(marks)}{tail.strip()}")
+
+
+_ADJACENT_MARKS = re.compile(r"(\[E\d+\])(?:[ \t]*\1)+")
+
+
+def _collapsed(text: str) -> str:
+    """The text with a mark that stands twice in a row once."""
+    return _ADJACENT_MARKS.sub(r"\1", text)
+
+
+def _marks_of(text: str) -> list[str]:
+    return [m.group(0).strip() for m in _MARK.finditer(text)]
+
+
+def _end_marks(piece: dict) -> list[str]:
+    """The marks of the piece that stood at its end: all its marks but the ones in the middle, in order."""
+    rest = list(piece["marks"])
+    for mark in piece["inner"]:
+        rest.remove(mark)
+    return rest
+
+
+def _placed(piece: dict, line: str) -> tuple[str, bool]:
+    """(the translated piece with its marks, whether it fell back to marks at its end). The marks that stood in the
+    middle of the English piece were sent inside its line: when the line has exactly them, in the same order, they
+    stay where the translation put them and the marks of its end follow. Otherwise the marks of the line are
+    dropped and all marks of the piece go at its end."""
+    if not piece["inner"]:
+        return _with_marks(line, piece["marks"]), False
+    if _marks_of(line) == piece["inner"]:
+        return _with_marks(line, _end_marks(piece)), False
+    return _with_marks(_MARK.sub("", line).strip(), piece["marks"]), True
 
 
 def _numbered_lines(reply: str) -> dict[int, str]:
@@ -2918,7 +3042,7 @@ def _assembled(pieces: list[dict], tail: str, lines: dict[int, str]) -> tuple[st
     """(the translation with every mark back, placed by paragraph). By piece when every piece came back once; else
     the lines of each paragraph are joined and its marks go at the end of the paragraph."""
     if set(lines) == set(range(1, len(pieces) + 1)):
-        return "".join(p["before"] + _with_marks(lines[i], p["marks"]) for i, p in enumerate(pieces, start=1)) + tail, False
+        return "".join(p["before"] + _placed(p, lines[i])[0] for i, p in enumerate(pieces, start=1)) + tail, False
     out = []
     last = max((p["paragraph"] for p in pieces), default=0)
     extra = [lines[n] for n in sorted(lines) if not 1 <= n <= len(pieces)]
@@ -2928,7 +3052,7 @@ def _assembled(pieces: list[dict], tail: str, lines: dict[int, str]) -> tuple[st
         marks = [m for _, p in members for m in p["marks"]]
         first = members[0][1]
         # The layout between the paragraph's pieces is lost with them: its lines are joined by a space.
-        out.append(first["before"] + _with_marks(" ".join(texts), marks))
+        out.append(first["before"] + _with_marks(_MARK.sub("", " ".join(texts)).strip(), marks))
     return "".join(out) + tail, True
 
 
@@ -3077,20 +3201,21 @@ def _rendered_answer(
         "language": language, "attempts": 0, "problems": [], "englishAnswer": answer, "served": "english",
         "pieces": len(pieces), "piecesReturned": None, "placedByParagraph": False,
         "marksMovedFromMidSentence": sum(p["moved"] for p in pieces), "monitor": None,
+        "piecesWithMidSentenceMark": sum(1 for p in pieces if p["inner"]), "piecesMarksAtEnd": None,
     }
     if not pieces:
         record["served"] = "rendering"
         return answer, record
-    numbered = "\n".join(f"{i}| {p['text']}" for i, p in enumerate(pieces, start=1))
+    numbered = "\n".join(f"{i}| {p['marked']}" for i, p in enumerate(pieces, start=1))
     instruction = _rendering_instruction(language, question)
-    candidates: list[tuple[str, bool, int]] = []
+    candidates: list[tuple[str, bool, int, int]] = []
     record["foreignScript"] = []
 
     def checked(number: int, text: str, translation: list[str]) -> str:
         """The piece, translated once more alone when it holds letters of a foreign script; the better attempt."""
         if not 1 <= number <= len(pieces):
             return text
-        english_piece = pieces[number - 1]["text"]
+        english_piece = pieces[number - 1]["marked"]
         scripts = _foreign_scripts(text, english_piece, translation)
         if not scripts:
             return text
@@ -3126,7 +3251,7 @@ def _rendered_answer(
                         piece = pieces[shown]
                         so_far = [sent[n] for n in sorted(sent)] + [lines[shown + 1]]
                         sent[shown + 1] = checked(shown + 1, lines[shown + 1], so_far)
-                        yield ("token", _unmasked(piece["before"] + _with_marks(sent[shown + 1], piece["marks"]), blocks))
+                        yield ("token", _unmasked(piece["before"] + _placed(piece, sent[shown + 1])[0], blocks))
                         shown += 1
         except LLMGenerationError as exc:
             logger.warning("Answer rendering in %s failed (attempt %d): %s", language, attempt, exc)
@@ -3140,7 +3265,7 @@ def _rendered_answer(
         if stream and attempt == 1 and not by_paragraph:
             # The last line has no line break after it; the text after the last piece (a code block) comes last.
             rest = "".join(
-                p["before"] + _with_marks(lines[i], p["marks"]) for i, p in enumerate(pieces, start=1) if i > shown
+                p["before"] + _placed(p, lines[i])[0] for i, p in enumerate(pieces, start=1) if i > shown
             )
             if rest + tail:
                 yield ("token", _unmasked(rest + tail, blocks))
@@ -3150,16 +3275,21 @@ def _rendered_answer(
             logger.warning("Answer rendering in %s refused (attempt %d): %s", language, attempt, exc)
             record["problems"].append(str(exc)[:200])
             continue
-        candidates.append((text, by_paragraph, len(lines)))
+        at_end = (
+            sum(1 for p in pieces if p["inner"]) if by_paragraph
+            else sum(1 for i, p in enumerate(pieces, start=1) if p["inner"] and _placed(p, lines[i])[1])
+        )
+        candidates.append((text, by_paragraph, len(lines), at_end))
         if not by_paragraph:
             break
         record["problems"].append(
             f"{len(lines)} numbered lines came back for {len(pieces)}; reply with exactly the lines 1 to {len(pieces)}"
         )
     if candidates:
-        text, by_paragraph, returned = next((c for c in candidates if not c[1]), candidates[-1])
+        text, by_paragraph, returned, at_end = next((c for c in candidates if not c[1]), candidates[-1])
         record.update(served="rendering", placedByParagraph=by_paragraph, piecesReturned=returned)
         rendered = _unmasked(text, blocks)
+        record["piecesMarksAtEnd"] = at_end
         record["monitor"] = _rendering_monitor(answer, rendered)
         return rendered, record
     from helpdesk.services.fixed_text_language import in_question_language
@@ -3293,6 +3423,7 @@ def generate_answer_llm(
                     example_check=False,  # checked below for every answer, as before
                     with_example=bool(example_elements or structure_element),
                     legislation=_has_prose_evidence(chunks, max_chunks),
+                    verdict=lambda: signals.get("evidence_answers_question"),
                 )
             )
         except Exception as fatal_error:
@@ -3703,6 +3834,7 @@ def stream_answer_llm(
             example_check=True,
             with_example=bool(example_elements or structure_element),
             legislation=_has_prose_evidence(chunks, max_chunks),
+            verdict=lambda: signal.get("evidence_answers_question"),
         )
         if outcome["empty"]:
             yield ("done", _nothing_to_add(chunks))

@@ -10,7 +10,7 @@ For an amended act the consolidated text is the one to read, so it ranks above t
 the amending acts stay indexed for questions about what changed.
 
 Requirements & design: Andrej Tibaut, Sara Guerra de Oliveira (UM KGPI)
-Created: 2026-11-01  |  Modified: 2026-11-05
+Created: 2026-11-01  |  Modified: 2026-12-02
 """
 
 from __future__ import annotations
@@ -87,6 +87,15 @@ ACTS: tuple[Act, ...] = (
         0.6,
     ),
     Act("32023L2661", "Directive (EU) 2023/2661 amending Directive 2010/40/EU (ITS Directive)", "amending", 0.6),
+    # ITS Directive priority actions (e) and (d), issue #742. Neither act has been amended; its two
+    # corrigenda are to the Swedish text only (checked 2026-12-02). A revision of both is under way.
+    Act("32013R0885", "Delegated Regulation (EU) No 885/2013 on safe and secure truck parking (SSTP)", "act", 0.9),
+    Act(
+        "32013R0886",
+        "Delegated Regulation (EU) No 886/2013 on safety-related traffic information (SRTI)",
+        "act",
+        0.9,
+    ),
     # MMTIS Art. 4(1)(c): "for the spatial network the requirements set out in Article 7 of Directive
     # 2007/2/EC". Article 7 is implemented by Regulation 1089/2010, whose Annex II section 7 is the
     # Transport Networks theme. Ranked below the mobility acts: they support MMTIS, not replace it.
@@ -389,7 +398,13 @@ VOCABULARY_PATH = REGULATIONS_DIR / "eu-legislation-definitions.ttl"
 VOCABULARY_NAMESPACE = "https://napcore.eu/ontology/eu-legislation#"
 STANDARD_ONTOLOGIES_DIR = REGULATIONS_DIR.parent / "ontology" / "standards"
 # The definitive texts: the amending acts' definitions are already in the consolidated texts.
-_VOCABULARY_ACTS = {"02017R1926-20240304": "MMTIS", "02010L0040-20231220": "ITSD", "32026R0253": "TELTSI"}
+_VOCABULARY_ACTS = {
+    "02017R1926-20240304": "MMTIS",
+    "02010L0040-20231220": "ITSD",
+    "32026R0253": "TELTSI",
+    "32013R0885": "SSTP",
+    "32013R0886": "SRTI",
+}
 _DEFINITION = re.compile(r"^(?:\(\w+\)\s*\|?\s*)?((?:‘[^’]+’(?:\s*,\s*|\s+or\s+)?)+)\s+means\s+(.+)$")
 _QUOTED_TERM = re.compile(r"‘([^’]+)’")
 _LABEL_IN_TTL = re.compile(r'(?:rdfs:label|skos:prefLabel|skos:altLabel)\s+"([^"]+)"')
@@ -399,7 +414,7 @@ _VOCABULARY_LABEL_LINE = re.compile(r'^skos:(?:prefLabel|altLabel) "([^"]+)"@en 
 @dataclass
 class Definition:
     act: Act
-    code: str  # MMTIS, ITSD or TELTSI
+    code: str  # MMTIS, ITSD, TELTSI, SSTP or SRTI
     anchor: str
     labels: list[str]  # the term first, then its other names (e.g. "Intelligent Transport Systems", "ITS")
     text: str

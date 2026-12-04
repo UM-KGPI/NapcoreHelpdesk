@@ -18,6 +18,8 @@ from helpdesk.services.llm_generator import (
     _stream_request_chat_completion,
     _validate_no_unsupported_element_purpose_claims,
     _strip_non_evidence_markup,
+    _strip_raw_filenames,
+    _validate_no_raw_filenames,
     generate_answer_llm,
     question_language,
     stream_answer_llm,
@@ -598,6 +600,110 @@ class UnwrapJsonAnswerTests(SimpleTestCase):
         from helpdesk.services.llm_generator import _unwrap_json_answer
 
         self.assertEqual(_unwrap_json_answer("Plain prose."), "Plain prose.")
+
+
+class StripRawFilenamesTests(SimpleTestCase):
+    CHUNKS = [
+        {
+            "sourcePath": "examples/ws_siri_request/siri_generic/exa_dataReceived_response.xml",
+            "text": '<Siri xsi:schemaLocation="http://www.siri.org.uk/siri ../../../xsd/NeTEx_siri_SG.xsd">',
+        }
+    ]
+
+    def test_basename_named_by_chunk_text_is_kept(self):
+        answer = "its schema location points to a file named NeTEx_siri_SG.xsd [E2], so it is checked."
+        self.assertEqual(_strip_raw_filenames(answer, self.CHUNKS), answer)
+
+    def test_path_named_by_chunk_text_is_kept_whole(self):
+        answer = "its schemaLocation is ../../../xsd/NeTEx_siri_SG.xsd [E2]."
+        self.assertEqual(_strip_raw_filenames(answer, self.CHUNKS), answer)
+
+    def test_path_without_leading_segments_matches_text_path(self):
+        answer = "see xsd/NeTEx_siri_SG.xsd [E2]."
+        self.assertEqual(_strip_raw_filenames(answer, self.CHUNKS), answer)
+
+    def test_invented_name_is_still_removed(self):
+        out = _strip_raw_filenames("see invented_file.xml [E2] and other.xsd.", self.CHUNKS)
+        self.assertNotIn("invented_file.xml", out)
+        self.assertNotIn("other.xsd", out)
+
+    def test_removed_path_leaves_no_relative_fragment(self):
+        out = _strip_raw_filenames("it is ../../../xsd/made_up.xsd [E2] and ./local/made_up.xml [E1].", self.CHUNKS)
+        self.assertNotIn("../", out)
+        self.assertNotIn("./", out)
+        self.assertNotIn("made_up", out)
+
+    def test_path_with_other_folder_for_text_file_is_removed(self):
+        out = _strip_raw_filenames("see other/dir/NeTEx_siri_SG.xsd [E2].", self.CHUNKS)
+        self.assertNotIn("NeTEx_siri_SG", out)
+
+    def test_source_path_basename_still_kept(self):
+        answer = "the file exa_dataReceived_response.xml [E1] shows it."
+        self.assertEqual(_strip_raw_filenames(answer, self.CHUNKS), answer)
+
+    def test_fenced_code_block_untouched(self):
+        answer = "text\n```xml\n<a href=\"../../nowhere/x.xsd\"/>\n```\nend"
+        self.assertEqual(_strip_raw_filenames(answer, self.CHUNKS), answer)
+
+
+class ValidateRawFilenamesTests(SimpleTestCase):
+    """The validator accepts exactly what the strip keeps (one shared allowlist)."""
+
+    CHUNKS = [
+        {
+            "sourcePath": "examples/ws_siri_request/siri_generic/exa_dataReady_response.xml",
+            "text": '<Siri xsi:schemaLocation="http://www.siri.org.uk/siri ../../../xsd/NeTEx_siri_SG.xsd">',
+        }
+    ]
+
+    def _accepts(self, answer):
+        try:
+            _validate_no_raw_filenames(answer=answer, chunks=self.CHUNKS)
+        except LLMGenerationError:
+            return False
+        return True
+
+    def test_prod_case_path_named_only_by_chunk_text_passes(self):
+        _validate_no_raw_filenames(
+            answer="The example points to ../../../xsd/NeTEx_siri_SG.xsd in its schemaLocation [E1].",
+            chunks=self.CHUNKS,
+        )
+
+    def test_url_run_into_text_path_passes(self):
+        # The model dropped the space between the namespace URL and the relative path.
+        self.assertTrue(
+            self._accepts(
+                'Its schema location is `xsi:schemaLocation="http://www.siri.org.uk/siri../../../xsd/NeTEx_siri_SG.xsd"` [E1].'
+            )
+        )
+
+    def test_dot_segments_do_not_admit_other_folders(self):
+        self.assertFalse(self._accepts("It is other/dir/NeTEx_siri_SG.xsd [E1]."))
+        self.assertFalse(self._accepts("It is other/../dir/NeTEx_siri_SG.xsd [E1]."))
+        self.assertFalse(self._accepts("It is example.org/ns../../../xsd/made_up.xsd [E1]."))
+
+    def test_name_found_only_in_chunk_text_passes(self):
+        self.assertTrue(self._accepts("It names NeTEx_siri_SG.xsd [E1]."))
+
+    def test_invented_name_is_rejected(self):
+        self.assertFalse(self._accepts("It names invented_file.xsd [E1]."))
+
+    def test_strip_keeps_name_iff_validator_accepts(self):
+        cases = [
+            "It names NeTEx_siri_SG.xsd [E1].",
+            "It points to ../../../xsd/NeTEx_siri_SG.xsd [E1].",
+            "It points to xsd/NeTEx_siri_SG.xsd [E1].",
+            "It points to other/dir/NeTEx_siri_SG.xsd [E1].",
+            "It is in exa_dataReady_response.xml [E1].",
+            "It is in elsewhere/exa_dataReady_response.xml [E1].",
+            "It names invented_file.xsd [E1].",
+            "It points to ../../made_up/invented_file.xml [E1].",
+            "Plain prose without a file [E1].",
+        ]
+        for answer in cases:
+            with self.subTest(answer=answer):
+                kept = _strip_raw_filenames(answer, self.CHUNKS) == answer
+                self.assertEqual(kept, self._accepts(answer))
 
 
 class StripNonEvidenceMarkupTests(SimpleTestCase):

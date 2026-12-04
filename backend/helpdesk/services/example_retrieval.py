@@ -256,6 +256,8 @@ def retrieve_concept_examples_with_fallback(
 
 
 EXCERPT_CHARS = 2000
+# The repository of a graph example whose file no checkout holds (what every record carried before).
+DEFAULT_EXAMPLE_REPOSITORY = "https://github.com/TransmodelEcosystem/NeTEx"
 
 
 def concept_excerpt(content: str, element: str, max_chars: int = EXCERPT_CHARS) -> str:
@@ -275,13 +277,18 @@ def concept_excerpt(content: str, element: str, max_chars: int = EXCERPT_CHARS) 
     return content[start : start + max_chars]
 
 
-def format_examples_as_chunks(examples: list[dict], commit_sha: str = "") -> list[dict]:
+def format_examples_as_chunks(
+    examples: list[dict], commit_sha: str = "", commit_shas: dict[str, str] | None = None
+) -> list[dict]:
     """Convert example metadata to chunk format for LLM context.
 
     Each chunk represents one example file with metadata for attribution.
     Includes match type and mode-agnostic reasoning for cross-mode examples.
     Attempts to load actual XML content to provide concrete evidence. `commit_sha` is the commit the
     example repository was indexed at, when known; without it the chunk carries an empty commit.
+    `commit_shas` maps a repository URL to the commit it was indexed at: when given, a record carries the commit of
+    its own repository (the empty commit when that repository has none), not `commit_sha`, so a citation link built
+    from repository, commit and path points at a commit of the repository that holds the file.
     """
     chunks = []
     for example in examples:
@@ -304,7 +311,10 @@ def format_examples_as_chunks(examples: list[dict], commit_sha: str = "") -> lis
         chunk_id_int = hash(chunk_id_str) % (10 ** 8)
 
         # Try to load actual XML content
-        file_content = _load_example_file_content(example["file_path"])
+        file_content, found_in = _locate_example_file(example["file_path"])
+        if not found_in:
+            # No checkout holds the file: the record keeps the NeTEx repository it always had.
+            logger.info("Example file %s is in no checkout; its repository stays %s", example["file_path"], DEFAULT_EXAMPLE_REPOSITORY)
         element = re.split(r"[#/:]", example.get("concept", ""))[-1]
 
         # Build chunk text with actual content if available, fallback to metadata
@@ -335,8 +345,8 @@ def format_examples_as_chunks(examples: list[dict], commit_sha: str = "") -> lis
             "standards_scope": _extract_standard_from_concept(example["concept"]),
             "match_type": match_type,
             "similarity_reason": similarity_reason,
-            "repository_url": "https://github.com/TransmodelEcosystem/NeTEx",
-            "commit_sha": commit_sha or "",
+            "repository_url": found_in or DEFAULT_EXAMPLE_REPOSITORY,
+            "commit_sha": (commit_sha if commit_shas is None else commit_shas.get(found_in or DEFAULT_EXAMPLE_REPOSITORY, "")) or "",
             "embedding_vector": None,  # Will be computed on-demand during ranking
             "heading": "",
         }
@@ -345,52 +355,46 @@ def format_examples_as_chunks(examples: list[dict], commit_sha: str = "") -> lis
     return chunks
 
 
-def _load_example_file_content(file_path: str) -> str:
-    """Load and extract text content from example XML files.
+def _example_roots() -> list[tuple[str, "Path"]]:
+    """The checkouts an example file can be read from, each with the repository URL the index stores for it.
 
-    Attempts to load from known repository locations. File paths are stored as
-    relative paths (e.g., "examples/ActualServiceDimensions.xml") but the source
-    standard (NeTEx, OpRa, SIRI) isn't recorded, so we try all repositories.
+    One checkout per configured source, SOURCE_CHECKOUT_DIR/<name>, as the indexer and the refresh use them. The
+    URLs are the indexer's own (settings.SEED_REPO_*, canonical spelling), so a label taken from here equals the
+    repository_url of the same file's index pieces.
+    """
+    from pathlib import Path
+    from django.conf import settings
 
-    Returns the file's text (callers cut an excerpt), or empty string if not found.
+    from helpdesk.services.repository_urls import canonical_repository_url
+    from helpdesk.services.source_refresh import configured_sources
 
-    Args:
-        file_path: Relative path like "examples/path/to/file.xml"
+    checkout_root = Path(settings.SOURCE_CHECKOUT_DIR)
+    return [(canonical_repository_url(source.url), checkout_root / source.name) for source in configured_sources()]
 
-    Returns:
-        Full text of the XML file, or empty string if not found
+
+def _locate_example_file(file_path: str) -> tuple[str, str]:
+    """Read an example file from the checkouts and say which repository it came from.
+
+    File paths are stored as relative paths (e.g. "examples/ActualServiceDimensions.xml") without the standard
+    they belong to, so every checkout is tried; the one that holds the file gives the repository.
+
+    Returns (text, repository URL), or ("", "") when no checkout holds the file.
     """
     if not file_path:
-        return ""
+        return "", ""
 
     try:
         from pathlib import Path
-        from django.conf import settings
 
-        # Get repository paths from environment or use defaults
-        netex_root = getattr(settings, "NETEX_REPO_PATH", "/workspace/NeTEx")
-        opra_root = getattr(settings, "OPRA_REPO_PATH", "/workspace/OpRa")
-        siri_root = getattr(settings, "SIRI_REPO_PATH", "/workspace/SIRI")
-
-        # Try each standard repository
-        # Examples can come from any standard, so we check all
-        possible_roots = [
-            Path(netex_root),
-            Path(opra_root),
-            Path(siri_root),
-            # Host development paths
-            Path("/Users/andrejt/Research/repositories/git/NeTEx"),
-            Path("/Users/andrejt/Research/repositories/git/OpRa"),
-            Path("/Users/andrejt/Research/repositories/git/SIRI"),
-        ]
+        roots = _example_roots()
 
         # Try direct path first
-        for root in possible_roots:
+        for repository_url, root in roots:
             full_path = root / file_path
             if full_path.exists() and full_path.is_file():
                 try:
                     with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        return f.read()
+                        return f.read(), repository_url
                 except Exception:
                     continue
 
@@ -398,7 +402,7 @@ def _load_example_file_content(file_path: str) -> str:
         # (e.g., "examples/ActualServiceDimensions.xml" -> "ActualServiceDimensions.xml")
         if "/" in file_path:
             filename = Path(file_path).name
-            for root in possible_roots:
+            for repository_url, root in roots:
                 # Search root/examples/ directory for the filename
                 examples_dir = root / "examples"
                 if examples_dir.exists():
@@ -406,16 +410,21 @@ def _load_example_file_content(file_path: str) -> str:
                         if found_file.is_file():
                             try:
                                 with open(found_file, 'r', encoding='utf-8', errors='ignore') as f:
-                                    return f.read()
+                                    return f.read(), repository_url
                             except Exception:
                                 continue
 
         logger.debug(f"Example file not found: {file_path}")
-        return ""
+        return "", ""
 
     except Exception as e:
         logger.debug(f"Failed to load example file {file_path}: {e}")
-        return ""
+        return "", ""
+
+
+def _load_example_file_content(file_path: str) -> str:
+    """The text of an example file from the checkouts, or an empty string when none holds it."""
+    return _locate_example_file(file_path)[0]
 
 
 def _ensure_uri(concept_id: str) -> str:

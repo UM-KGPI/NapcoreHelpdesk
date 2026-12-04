@@ -104,11 +104,11 @@ def matches(patterns: list[str], repository_url: str, source_path: str) -> bool:
 
 def _snapshot(items) -> list[tuple[str, str, str, float | None]]:
     # A semantic path block, or a class card added after a definition block, is evidence added after the passages
-    # (services/semantic_path.py, services/class_card.py), not a file found.
+    # (services/semantic_path.py, services/class_card.py, services/standard_card.py), not a file found.
     return [
         _item_fields(item)
         for item in list(items or [])
-        if not (isinstance(item, dict) and (item.get("semanticPath") or item.get("classCardAdded")))
+        if not (isinstance(item, dict) and (item.get("semanticPath") or item.get("classCardAdded") or item.get("standardCard")))
     ]
 
 

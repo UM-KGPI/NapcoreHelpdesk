@@ -40,11 +40,50 @@ class ExampleChunkCommitTests(SimpleTestCase):
     EXAMPLE = {"iri": "https://x/example/1", "file_path": "examples/a.xml", "concept": "https://x#Thing"}
 
     def test_commit_is_carried_when_known(self):
-        with patch("helpdesk.services.example_retrieval._load_example_file_content", return_value=""):
+        with patch("helpdesk.services.example_retrieval._locate_example_file", return_value=("", "")):
             chunk = format_examples_as_chunks([self.EXAMPLE], commit_sha="c" * 40)[0]
         self.assertEqual(chunk["commit_sha"], "c" * 40)
 
     def test_commit_is_empty_not_missing_when_unknown(self):
-        with patch("helpdesk.services.example_retrieval._load_example_file_content", return_value=""):
+        with patch("helpdesk.services.example_retrieval._locate_example_file", return_value=("", "")):
             chunk = format_examples_as_chunks([self.EXAMPLE])[0]
         self.assertEqual(chunk["commit_sha"], "")
+
+
+class ExampleChunkRepositoryTests(SimpleTestCase):
+    EXAMPLE = {"iri": "https://x/example/1", "file_path": "examples/a.xml", "concept": "https://x#Thing"}
+
+    def test_repository_is_the_checkout_that_holds_the_file(self):
+        siri = "https://github.com/TransmodelEcosystem/SIRI"
+        with patch("helpdesk.services.example_retrieval._locate_example_file", return_value=("<a/>", siri)):
+            chunk = format_examples_as_chunks([self.EXAMPLE])[0]
+        self.assertEqual(chunk["repository_url"], siri)
+
+    def test_repository_stays_the_old_default_when_no_checkout_holds_the_file(self):
+        with patch("helpdesk.services.example_retrieval._locate_example_file", return_value=("", "")):
+            chunk = format_examples_as_chunks([self.EXAMPLE])[0]
+        self.assertEqual(chunk["repository_url"], "https://github.com/TransmodelEcosystem/NeTEx")
+
+    def test_locate_gives_the_repository_of_the_root_with_the_file(self):
+        import tempfile
+        from pathlib import Path
+
+        from helpdesk.services import example_retrieval as er
+
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            (Path(b) / "examples").mkdir()
+            (Path(b) / "examples" / "x.xml").write_text("<x/>")
+            roots = [("https://example.org/one", Path(a)), ("https://example.org/two", Path(b))]
+            with patch.object(er, "_example_roots", return_value=roots):
+                self.assertEqual(er._locate_example_file("examples/x.xml"), ("<x/>", "https://example.org/two"))
+                self.assertEqual(er._locate_example_file("examples/none.xml"), ("", ""))
+
+    def test_commit_is_the_one_of_the_repository_that_holds_the_file(self):
+        netex, siri = "https://github.com/TransmodelEcosystem/NeTEx", "https://github.com/TransmodelEcosystem/SIRI"
+        shas = {netex: "n" * 40, siri: "s" * 40}
+        with patch("helpdesk.services.example_retrieval._locate_example_file", return_value=("<a/>", siri)):
+            chunk = format_examples_as_chunks([self.EXAMPLE], commit_sha="n" * 40, commit_shas=shas)[0]
+        self.assertEqual(chunk["commit_sha"], "s" * 40)
+        with patch("helpdesk.services.example_retrieval._locate_example_file", return_value=("<a/>", "https://example.org/x")):
+            chunk = format_examples_as_chunks([self.EXAMPLE], commit_sha="n" * 40, commit_shas=shas)[0]
+        self.assertEqual(chunk["commit_sha"], "")  # no commit known for that repository: the link falls back to its ref

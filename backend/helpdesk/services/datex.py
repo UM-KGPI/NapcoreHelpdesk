@@ -40,6 +40,7 @@ from helpdesk.services import ea_model
 from helpdesk.services.embeddings import build_text_embeddings_batch
 from helpdesk.services.service_status import mark_embedding
 from helpdesk.services.index_builder import build_chunk_embedding_text, build_content_hash
+from helpdesk.services.standard_card import AboutPointer, build_for_snapshots
 from helpdesk.services.napcore_site import Snapshot, chunk_snapshot, decode_entities, html_to_text, read_snapshot
 
 SCOPE = "DATEX II"
@@ -326,6 +327,14 @@ def page_name(url: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", path.replace("/", "--")) or "home"
 
 
+def snapshot_text(url: str, title: str, text: str) -> str | None:
+    """The stored snapshot of a page (docs/datex/pages/*.md), or None where the page has no text worth keeping.
+    The nightly check (services/datex_check.py) builds the same text to compare a live page with its snapshot."""
+    if len(text.strip()) < 80:
+        return None
+    return f"url: {url}\ntitle: {title or page_name(url)}\n\n{text.strip()}\n"
+
+
 def fetch_pages(out_dir: Path, report=None) -> dict[str, int]:
     """Fetch every documentation page of the release into out_dir/pages as text snapshots."""
     pages_dir = out_dir / PAGES_DIR.name
@@ -339,10 +348,10 @@ def fetch_pages(out_dir: Path, report=None) -> dict[str, int]:
             if report:
                 report(f"failed {url}: {error}")
             continue
-        if len(text.strip()) < 80:
+        snapshot = snapshot_text(url, title, text)
+        if snapshot is None:
             counts["empty"] += 1
             continue
-        snapshot = f"url: {url}\ntitle: {title or page_name(url)}\n\n{text.strip()}\n"
         (pages_dir / f"{page_name(url)}.md").write_text(snapshot, encoding="utf-8")
         counts["pages"] += 1
         if report:
@@ -451,6 +460,22 @@ def _index_records(repository_url: str, file_name: str, content: str, records: l
     return "indexed", len(records)
 
 
+# The section of the user guide that says what DATEX II is (services/standard_card.py).
+ABOUT = (
+    AboutPointer(standard="DATEX II", path="user-guide.md", start=r"^### What is DATEX II\?", end=r"^Go back to the previous page"),
+)
+
+
+def build_about_cards(pages_dir: Path = PAGES_DIR) -> dict[str, str]:
+    """The cards of ABOUT, cut from the stored pages, citing the page as its passages do."""
+
+    def identify(header: str) -> tuple[str, str, str]:
+        url = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)["url"]
+        return url, f"docs.datex2.eu/v{VERSION}/{page_name(url)}", f"v{VERSION}"
+
+    return build_for_snapshots(ABOUT, pages_dir, identify)
+
+
 def index_datex(model_path: Path = MODEL_PATH, pages_dir: Path = PAGES_DIR, report=None) -> dict[str, int]:
     """Index the model and every page whose file changed; remove pages no longer present."""
     counts = {"indexed": 0, "unchanged": 0, "removed": 0, "chunks": 0}
@@ -479,6 +504,7 @@ def index_datex(model_path: Path = MODEL_PATH, pages_dir: Path = PAGES_DIR, repo
     counts["removed"] = stale.values("repository_url").distinct().count()
     stale.delete()
     IndexedSourceFile.objects.filter(commit_sha=f"v{VERSION}").exclude(repository_url__in=present).delete()
+    build_about_cards(pages_dir)
     return counts
 
 

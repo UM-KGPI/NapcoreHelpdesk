@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { HelpdeskApiClient } from "../api";
-import type { HarvestJobResponse, HarvestSource } from "../types";
+import type { HarvestJobResponse, HarvestSource, SourceCheck } from "../types";
 
 // A harvest runs in the Celery worker; the panel polls its state until it finishes.
 const POLL_INTERVAL_MS = 3000;
@@ -84,6 +84,7 @@ function HarvestJobReport({ job }: { job: HarvestJobState }) {
 
 export default function HarvestSourcesPanel({ client, token }: HarvestSourcesPanelProps) {
   const [sources, setSources] = useState<HarvestSource[]>([]);
+  const [checks, setChecks] = useState<SourceCheck[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [fullReindex, setFullReindex] = useState(false);
   const [job, setJob] = useState<HarvestJobState | null>(null);
@@ -93,6 +94,7 @@ export default function HarvestSourcesPanel({ client, token }: HarvestSourcesPan
     try {
       const response = await client.listSources();
       setSources(response.sources);
+      setChecks(response.checks ?? []);
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
@@ -185,6 +187,22 @@ export default function HarvestSourcesPanel({ client, token }: HarvestSourcesPan
                     Harvest &amp; index
                   </button>
                 </td>
+              </tr>
+            ))}
+            {checks.map((check) => (
+              <tr key={check.name}>
+                <td>
+                  <a href={check.portalUrl} target="_blank" rel="noreferrer">{check.name}</a>
+                  <span className="muted tiny"> (v{check.version})</span>
+                </td>
+                <td colSpan={5}>
+                  {check.lastCheckedAt
+                    ? `Last check ${formatTime(check.lastCheckedAt)}: ${check.result}${check.summary ? `, ${check.summary}` : ""}`
+                    : "Not checked yet"}
+                  <br />
+                  <span className="muted tiny">{check.note}</span>
+                </td>
+                <td />
               </tr>
             ))}
           </tbody>

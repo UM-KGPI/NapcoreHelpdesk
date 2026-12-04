@@ -52,6 +52,7 @@ env = environ.Env(
     SOURCE_REFRESH_ENABLED=(bool, False),
     SOURCE_REFRESH_HOUR=(int, 3),
     SOURCE_REFRESH_MINUTE=(int, 30),
+    DATEX_CHECK_ENABLED=(bool, True),
     SOURCE_CHECKOUT_DIR=(str, "/app/repos"),
     GITHUB_API_TOKEN=(str, ""),
     GITHUB_API_VERIFY_SSL=(bool, True),
@@ -106,6 +107,7 @@ env = environ.Env(
     PROPERTY_TERMS_ENABLED=(bool, True),
     # Answer composition rules in the answer prompt (llm_generator.COMPOSITION_RULE).
     ANSWER_COMPOSITION_ENABLED=(bool, True),
+    SENTENCE_CHECK_UNION_ENABLED=(bool, False),
     # Generated NeTEx fragments for "example with values" questions, validated against the XSD
     # (netex_example_generator).
     NETEX_EXAMPLE_GENERATOR_ENABLED=(bool, True),
@@ -171,6 +173,10 @@ env = environ.Env(
     # standards use ("datex", "transmodel"). EMPTY MEANS OFF: no card, no read of the card's members at the ontology
     # load, evidence unchanged. (For RETRIEVAL_SEMANTIC_PATH_ONTOLOGIES above empty means every ontology.)
     RETRIEVAL_CLASS_CARD_ONTOLOGIES=(str, ""),
+    # A question that names two or more standards gets each standard's own "about" text as an extra evidence block
+    # (services/standard_card.py). Off by default.
+    STANDARD_CARDS_ENABLED=(bool, False),
+    STANDARD_CARD_MAX_CHARS=(int, 4000),
     INDEX_CUT_VERSION=(int, 0),
     RETRIEVAL_SCORING_CANDIDATE_CAP=(int, 32),
     RETRIEVAL_PRESELECT_PIECES_PER_FILE=(int, 2),
@@ -182,6 +188,7 @@ env = environ.Env(
     RETRIEVAL_LEXICAL_POOL_SIZE=(int, 8),
     RETRIEVAL_CONCEPT_NO_BOOST_MATCHES=(str, "stop,loose,common"),
     RETRIEVAL_RELATION_ANCHOR_DROP_INSIDE_LONGER_TERM=(bool, True),
+    RETRIEVAL_NAMED_ACT_ORDER=(bool, True),
     VECTOR_INDEX_SEARCH=(bool, True),
     VECTOR_INDEX_PROBES=(int, 20),
     VECTOR_INDEX_DIMENSIONS=(int, 0),
@@ -357,6 +364,8 @@ STATUS_BUSY_LOAD_PER_CPU = env.float("STATUS_BUSY_LOAD_PER_CPU", default=1.0)
 SOURCE_REFRESH_ENABLED = env("SOURCE_REFRESH_ENABLED")
 SOURCE_REFRESH_HOUR = env("SOURCE_REFRESH_HOUR")
 SOURCE_REFRESH_MINUTE = env("SOURCE_REFRESH_MINUTE")
+# The nightly refresh also checks the DATEX II portal for changes (read-only; services/datex_check.py).
+DATEX_CHECK_ENABLED = env("DATEX_CHECK_ENABLED")
 SOURCE_CHECKOUT_DIR = env("SOURCE_CHECKOUT_DIR").strip() or "/app/repos"
 GITHUB_API_TOKEN = env("GITHUB_API_TOKEN", default="").strip()
 GITHUB_API_VERIFY_SSL = env("GITHUB_API_VERIFY_SSL")
@@ -430,6 +439,7 @@ VOCABULARY_BRIDGE_ENABLED = env("VOCABULARY_BRIDGE_ENABLED")
 VOCABULARY_BRIDGE_TIMEOUT_SECONDS = env("VOCABULARY_BRIDGE_TIMEOUT_SECONDS")
 PROPERTY_TERMS_ENABLED = env("PROPERTY_TERMS_ENABLED")
 ANSWER_COMPOSITION_ENABLED = env("ANSWER_COMPOSITION_ENABLED")
+SENTENCE_CHECK_UNION_ENABLED = env("SENTENCE_CHECK_UNION_ENABLED")
 NETEX_EXAMPLE_GENERATOR_ENABLED = env("NETEX_EXAMPLE_GENERATOR_ENABLED")
 # "What does X contain" answered from the NeTEx schema index (services/schema_structure.py).
 SCHEMA_STRUCTURE_ENABLED = env("SCHEMA_STRUCTURE_ENABLED")
@@ -531,6 +541,8 @@ RETRIEVAL_INHERITED_MEMBERS = env("RETRIEVAL_INHERITED_MEMBERS")
 RETRIEVAL_SEMANTIC_PATH_ENABLED = env("RETRIEVAL_SEMANTIC_PATH_ENABLED")
 RETRIEVAL_SEMANTIC_PATH_ONTOLOGIES = env("RETRIEVAL_SEMANTIC_PATH_ONTOLOGIES")
 RETRIEVAL_CLASS_CARD_ONTOLOGIES = env("RETRIEVAL_CLASS_CARD_ONTOLOGIES")
+STANDARD_CARDS_ENABLED = env("STANDARD_CARDS_ENABLED")
+STANDARD_CARD_MAX_CHARS = env("STANDARD_CARD_MAX_CHARS")
 # The cut a file gets when neither it nor its repository (or kind of harvested document) has rows yet: 0 the cut
 # of before, 1 the prepared cut. A file with rows keeps their cut on every refresh (services/prepared_index.py);
 # the command prepare_index --cut-version changes it. 0 by default, so an index built before stays as it is.
@@ -562,6 +574,9 @@ RETRIEVAL_CONCEPT_NO_BOOST_MATCHES = env("RETRIEVAL_CONCEPT_NO_BOOST_MATCHES")
 # matches ("journey" in "journey pattern", "vehicle" in "vehicle journey") is no anchor for relation-path
 # passages (retrieval_gateway, concepts_inside_longer_terms). False: every question concept is an anchor.
 RETRIEVAL_RELATION_ANCHOR_DROP_INSIDE_LONGER_TERM = env("RETRIEVAL_RELATION_ANCHOR_DROP_INSIDE_LONGER_TERM")
+# True: the passages of an EU act the question names are ordered among themselves by the question without the act's
+# name (retrieval_gateway._order_named_act_passages). False: by the question as asked.
+RETRIEVAL_NAMED_ACT_ORDER = env("RETRIEVAL_NAMED_ACT_ORDER")
 # Vector search through the ivfflat index (retrieval_gateway._nearest_ids_by_index); False: the exact scan.
 VECTOR_INDEX_SEARCH = env("VECTOR_INDEX_SEARCH")
 VECTOR_INDEX_PROBES = env("VECTOR_INDEX_PROBES")

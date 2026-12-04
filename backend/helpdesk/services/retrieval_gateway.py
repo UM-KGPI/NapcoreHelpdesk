@@ -72,12 +72,14 @@ from helpdesk.services.embeddings import (
 )
 from helpdesk.services.concept_extractor import extract_concepts, build_enriched_query
 from helpdesk.services.xsd_schema_extractor import retrieve_schema_definitions_for_concepts
+from helpdesk.services.repository_urls import file_key as _file_key
 from helpdesk.services.example_retrieval import (
     format_examples_as_chunks,
     retrieve_concept_examples_with_fallback,
 )
 from helpdesk.services.ontology_evidence import (
     format_definitions_as_chunks,
+    STANDARD_REPOSITORIES,
     indexed_commit_shas,
     retrieve_concept_definitions,
 )
@@ -96,7 +98,7 @@ from helpdesk.services.schema_overlap import format_overlap_chunk, overlap_for_s
 from helpdesk.services.service_abbreviations import expand_abbreviations, services_in_question
 from helpdesk.services.vocabulary_bridge import bridged_question_concepts
 from helpdesk.services.property_terms import question_property_concepts
-from helpdesk.services import class_card, inherited_members, semantic_path
+from helpdesk.services import class_card, inherited_members, semantic_path, standard_card
 from helpdesk.services.semantic_graph import (
     CONCEPT_TO_TRANSMODEL,
     GRAPH_CONCEPT_ALIASES,
@@ -660,6 +662,71 @@ MAX_LINKED_PROVISIONS = 2
 MAX_PROVISION_SIBLINGS = 1
 
 
+# A question that keeps fewer content words than this once the act's name is taken out ("What is MMTIS?") is
+# about the act as a whole: its passages keep the order of the question as asked.
+NAMED_ACT_MIN_LEXEMES = 2
+
+
+def _order_named_act_passages(question: str, chunks: list, embedding_input) -> int:
+    """The passages of an act the question names take their places in the pool in the order of their similarity
+    to the question as asked plus their similarity to the question without the act's name. Returns how many
+    passages changed similarity.
+
+    Every passage of an act starts with the act's name (regulations._chunk_records), and a question that names
+    the act is near all of them through that name alike: their similarities differ by hundredths, and the order
+    follows the passages' length and wording around the name, not what the question asks of the act. Without
+    the name, the question's own words count. Both are summed, not replaced: the question without the name loses
+    what it asks of the act as a whole ("What is <act> and how ..." no longer finds the article on the subject
+    matter), and on its own it often tells two pieces of one article apart by less than a thousandth.
+
+    The act's passages keep the similarities they had, as one set: the act gains or loses no place against the
+    other sources, only which of its passages holds which place changes. Each named act is ordered on its own.
+    embedding_input: the question text -> the text the query vector is built from, as for the question itself.
+    """
+    from helpdesk.services.question_parsing import named_acts, without_act_names
+
+    if not getattr(settings, "RETRIEVAL_NAMED_ACT_ORDER", True) or connection.vendor != "postgresql" or CosineDistance is None:
+        return 0
+    acts = named_acts(question)
+    if not acts:
+        return 0
+    asked = without_act_names(question)
+    if len(_question_lexemes(asked)) < NAMED_ACT_MIN_LEXEMES:
+        return 0
+    groups = {
+        act: [
+            chunk
+            for chunk in chunks
+            if isinstance(getattr(chunk, "id", None), int)
+            and getattr(chunk, "vector_similarity", None) is not None
+            and (getattr(chunk, "source_path", "") or "").partition("#")[0] == act
+        ]
+        for act in acts
+    }
+    groups = {act: members for act, members in groups.items() if len(members) >= 2}
+    if not groups:
+        return 0
+    asked_embedding = build_text_embedding(embedding_input(asked), kind="query")
+    ids = [chunk.id for members in groups.values() for chunk in members]
+    asked_similarity = dict(
+        SourceChunk.objects.filter(id__in=ids)
+        .annotate(asked=1.0 - CosineDistance("embedding_vector", asked_embedding))
+        .values_list("id", "asked")
+    )
+    changed = 0
+    for members in groups.values():
+        places = sorted((float(chunk.vector_similarity) for chunk in members), reverse=True)
+        order = sorted(
+            members,
+            key=lambda chunk: (-(float(chunk.vector_similarity) + float(asked_similarity.get(chunk.id) or 0.0)), chunk.id),
+        )
+        for chunk, similarity in zip(order, places):
+            if float(chunk.vector_similarity) != similarity:
+                chunk.vector_similarity = similarity
+                changed += 1
+    return changed
+
+
 def _linked_provision_candidates(standards: list[str], score: float, acts: list[str] | None = None) -> list[dict]:
     """Chunks of the provisions that name the standards (from the legislation vocabulary), as candidates.
 
@@ -893,11 +960,12 @@ def _named_example_candidates(question: str, scope: list[str] | None, score: flo
             best_words, matches = named, []
         matches.append((len(types), chunk))
     found: list[dict] = []
-    seen_paths: set[str] = set()
+    seen_files: set[tuple[str, str]] = set()
     for _, chunk in sorted(matches, key=lambda pair: (pair[0], pair[1].source_path, pair[1].chunk_id)):
-        if chunk.source_path in seen_paths or len(found) >= MAX_NAMED_EXAMPLES:
+        file = _file_key(chunk.repository_url, chunk.source_path)
+        if file in seen_files or len(found) >= MAX_NAMED_EXAMPLES:
             continue
-        seen_paths.add(chunk.source_path)
+        seen_files.add(file)
         found.append(_added_candidate(chunk, score))
     return found
 
@@ -1174,18 +1242,18 @@ def _cap_expanded_concepts(
 
 
 def _apply_source_path_cap(candidates: list[dict], max_per_source_path: int) -> list[dict]:
-    """Limit repeated hits from the same source path before final selection."""
+    """Limit repeated hits from the same file (repository and source path) before final selection."""
 
     if max_per_source_path <= 0:
         return candidates
 
     kept: list[dict] = []
-    per_path_count: dict[tuple[bool, str], int] = {}
+    per_path_count: dict[tuple[bool, tuple[str, str]], int] = {}
     for candidate in candidates:
         source_path = str(candidate.get("sourcePath", "") or "")
         # A generated ontology definition carries the path of the file it was made from, but it is
         # not a piece of that file: it counts on its own, so it cannot take the place of a real piece.
-        key = (candidate.get("docType") == "ontology-definition", source_path)
+        key = (candidate.get("docType") == "ontology-definition", _file_key(candidate.get("repositoryUrl"), source_path))
         current_count = per_path_count.get(key, 0)
         if source_path and current_count >= max_per_source_path:
             continue
@@ -1768,8 +1836,8 @@ _ALIAS_MATCH_TTL_SECONDS = 3600.0
 _SCAN_ROWS_PER_FILE = 8
 
 
-def _alias_rows(alias: str, base_queryset, limit: int | None) -> list[tuple[int, float, str]]:
-    """(id, quality_score, source_path) of the chunks with the alias in their path or label: one alias per query.
+def _alias_rows(alias: str, base_queryset, limit: int | None) -> list[tuple[int, float, tuple[str, str]]]:
+    """(id, quality_score, file key: repository and source path) of the chunks with the alias in their path or label: one alias per query.
 
     One alias at a time on purpose: OR-ing all aliases into one query made prod's planner give up the trigram
     indexes, first for a quality_score index walk (with ORDER BY ... LIMIT, 3.3 s), then for a parallel scan of
@@ -1779,14 +1847,14 @@ def _alias_rows(alias: str, base_queryset, limit: int | None) -> list[tuple[int,
     rows = (
         base_queryset.filter(models.Q(source_path__icontains=alias) | models.Q(label__icontains=alias))
         .order_by()
-        .values_list("id", "quality_score", "source_path")
+        .values_list("id", "quality_score", "repository_url", "source_path")
     )
     if limit is not None:
         rows = rows[:limit]
-    return [(int(chunk_id), float(quality or 0.0), path or "") for chunk_id, quality, path in rows]
+    return [(int(chunk_id), float(quality or 0.0), _file_key(repository, path)) for chunk_id, quality, repository, path in rows]
 
 
-def _alias_matches(alias: str, scope: list[str] | None, base_queryset) -> tuple[tuple[int, float, str], ...] | None:
+def _alias_matches(alias: str, scope: list[str] | None, base_queryset) -> tuple[tuple[int, float, tuple[str, str]], ...] | None:
     """The alias's path/label matches among the scope's schema/example chunks, or None when there are more than
     GRAPH_ALIAS_MAX_CHUNKS (too generic to find candidates). Fetching stops at the bound + 1; results are cached
     per process for an hour, so a warm process runs no query here."""
@@ -1857,12 +1925,12 @@ def _graph_concept_candidates(
     base_queryset = (
         SourceChunk.objects.filter(_scope_query_filter(scope))
         .filter(doc_type__in=["schema", "example"])
-        .only("id", "text", "source_path", "label", "heading", "doc_type", "quality_score")
+        .only("id", "text", "repository_url", "source_path", "label", "heading", "doc_type", "quality_score")
     )
 
     selected_aliases: list[str] = []
     too_frequent: list[str] = []
-    path_matches: dict[int, tuple[float, str]] = {}
+    path_matches: dict[int, tuple[float, tuple[str, str]]] = {}
     seen_aliases: set[str] = set()
     for overlap_score, _specificity_score, alias in ranked_aliases:
         dedupe_key = alias.lower()
@@ -1908,7 +1976,7 @@ def _graph_concept_candidates(
     # candidates for "two quays" became 8 chunks of one accessibility example (2026-11-09).
     scan_limit = int(getattr(settings, "GRAPH_CANDIDATE_SCAN_LIMIT", 400))
     ordered_ids = []
-    rows_per_file: dict[str, int] = {}
+    rows_per_file: dict[tuple[str, str], int] = {}
     for chunk_id, (_quality, path) in sorted(path_matches.items(), key=lambda row: (-row[1][0], row[0])):
         if scan_limit > 0:
             if rows_per_file.get(path, 0) >= _SCAN_ROWS_PER_FILE:
@@ -1950,9 +2018,9 @@ def _graph_concept_candidates(
     ranked_candidates.sort(key=lambda value: (value[0], value[1], value[2]), reverse=True)
     per_file = int(getattr(settings, "GRAPH_CANDIDATES_PER_FILE", 2))
     selected: list = []
-    taken_per_file: dict[str, int] = {}
+    taken_per_file: dict[tuple[str, str], int] = {}
     for _rank_score, _quality_score, _chunk_id, chunk in ranked_candidates:
-        path = chunk.source_path or ""
+        path = _file_key(chunk.repository_url, chunk.source_path)
         if per_file > 0 and taken_per_file.get(path, 0) >= per_file:
             continue
         taken_per_file[path] = taken_per_file.get(path, 0) + 1
@@ -1999,8 +2067,8 @@ def _preselect_base_ids_by_file(
     `per_file` pieces of each, until `base_limit` is used. The budget counts rows, or with `count_files` files.
 
     _preselect_base_ids counts rows: a file cut into many pieces filled several of the slots, so the candidates
-    covered few files and, after the per-file limit, the final list was short. A file is its source path, as for
-    RETRIEVAL_MAX_SAME_SOURCE_PATH. As there, the last slots (at most a quarter) go to the strongest lexical
+    covered few files and, after the per-file limit, the final list was short. A file is its repository and source
+    path (_file_key), as for RETRIEVAL_MAX_SAME_SOURCE_PATH. As there, the last slots (at most a quarter) go to the strongest lexical
     matches not chosen yet, here with the same per-file limit. Ties: lexical rank, quality, then the lower id.
     """
     if base_limit <= 0:
@@ -2015,16 +2083,17 @@ def _preselect_base_ids_by_file(
             int(chunk.id),
         ),
     )
-    def file_of(chunk) -> str:  # a row without a path is a file of its own, as the per-file limit leaves it alone
-        return str(getattr(chunk, "source_path", "") or "") or f"#{int(chunk.id)}"
+    def file_of(chunk) -> tuple[str, str]:  # a row without a path is a file of its own, as the per-file limit leaves it alone
+        path = str(getattr(chunk, "source_path", "") or "")
+        return _file_key(getattr(chunk, "repository_url", ""), path) if path else ("", f"#{int(chunk.id)}")
 
-    pieces: dict[str, list] = {}
+    pieces: dict[tuple[str, str], list] = {}
     for chunk in ordered:
         pieces.setdefault(file_of(chunk), []).append(chunk)
 
     reserve = min(base_limit // 4, lexical_reserve)
     selected: set[int] = set()
-    admitted: dict[str, int] = {}
+    admitted: dict[tuple[str, str], int] = {}
     used = 0
     for path, file_pieces in pieces.items():  # dicts keep insertion order: files by their best piece
         if used >= base_limit - reserve:
@@ -2193,6 +2262,12 @@ def _retrieve_chunks_with_trace_untimed(
             result[0], max(1, int(settings.LLM_MAX_EVIDENCE_CHUNKS)), question=" ".join(filter(None, (question, english)))
         )
         result = (grown_chunks, {**result[1], "classCards": cards})
+    if standard_card.enabled():
+        # After the six, the path blocks and the class cards: the own "about" text of each standard the question names
+        # (the scope of the search), when two or more have one. Nothing is replaced.
+        grown_chunks, added = standard_card.with_cards(result[0], scope)
+        if added:
+            result = (grown_chunks, {**result[1], "standardCards": added})
     if inherited_members.enabled():
         # Last of all, on the passages the answer model gets: the members a class record inherits are appended to its text.
         grown_chunks, inherited = inherited_members.with_inherited(result[0], max(1, int(settings.LLM_MAX_EVIDENCE_CHUNKS)))
@@ -2603,8 +2678,11 @@ def _retrieve_chunks_once(
                     password=getattr(settings, "GRAPHDB_PASSWORD", ""),
                 )
                 if example_files:
+                    shas = indexed_commit_shas()
                     example_chunks = format_examples_as_chunks(
-                        example_files, commit_sha=indexed_commit_shas().get("NeTEx", "")
+                        example_files,
+                        commit_sha=shas.get("NeTEx", ""),
+                        commit_shas={url: shas[standard] for standard, url in STANDARD_REPOSITORIES.items() if standard in shas},
                     )
                     example_chunks_added = len(example_chunks)
                     if probe is not None:
@@ -2707,6 +2785,20 @@ def _retrieve_chunks_once(
                 graph_candidate_ids.append(int(graph_chunk.id))
     _record_stage("graphCandidateQueryMs", stage_start)
 
+    named_act_order_changed = 0
+    if postgres_candidates is not None and semantic_enabled():
+        stage_start = time.perf_counter()
+        named_act_order_changed = _order_named_act_passages(
+            question,
+            chunk_iterable,
+            lambda text: _build_query_embedding_input(
+                question=text,
+                hinted_standards=hinted_standards,
+                hinted_doc_types=hinted_doc_types,
+                expanded_concept_terms=all_concept_terms if all_concept_terms else None,
+            ),
+        )
+        _record_stage("namedActOrderMs", stage_start)
     if probe is not None:
         probe("pool", chunk_iterable)
     stage_start = time.perf_counter()
@@ -3150,6 +3242,7 @@ def _retrieve_chunks_once(
         "exampleChunksAdded": example_chunks_added + named_examples_added,
         "ontologyDefinitionsAdded": ontology_definitions_added,
         "relationPathsAdded": relation_paths_added,
+        "namedActOrderChanged": named_act_order_changed,
         "semanticPathConceptIds": sorted(path_ends),
         "semanticPathPhrasePairs": semantic_path.phrase_pairs(question, path_ends) if path_ends else [],
         "repositoryCoverageCount": repository_coverage_count,

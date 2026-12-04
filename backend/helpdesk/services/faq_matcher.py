@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from helpdesk.models import FAQEntry, FAQVersion
 from helpdesk.services.faq_text_utils import question_word_stems, stem_token
+from helpdesk.services.question_parsing import names_standard
 
 
 def _contains_any(text: str, tokens: list[str]) -> bool:
@@ -174,5 +175,21 @@ def match_faq(question: str, scope: list[str] | None = None) -> dict | None:
         "answer": version.answer,
         "citations": version.citations,
         "review_required": version.review_required,
+        "serve_as_written": version.serve_as_written,
         "scope_match": scope_match,
+        "standards_scope": sorted(entry_scope),
     }
+
+
+def faq_subject_veto(faq_match: dict | None, *question_texts: str | None) -> bool:
+    """Whether a serve_as_written match is about the Helpdesk itself while the question names a standard.
+
+    An entry flagged serve_as_written is served verbatim, and the keyword matcher cannot tell "the licence of
+    this Helpdesk" from "the licence of the DATEX II schema". An entry without a standards scope is about the
+    Helpdesk; a question that names a standard (in the question or its English rendering) is about that
+    standard, so the entry does not qualify and the question takes the normal path. An entry with a scope, and
+    an entry not flagged, keep their behaviour.
+    """
+    if not faq_match or not faq_match.get("serve_as_written") or faq_match.get("standards_scope"):
+        return False
+    return any(names_standard(text) for text in question_texts if text)

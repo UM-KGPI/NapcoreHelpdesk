@@ -25,6 +25,7 @@ from helpdesk.services.question_parsing import (
     names_indexed_act,
     parse_question_to_semantic_query,
     standards_named_in_legislation_question,
+    without_act_names,
 )
 from helpdesk.services.regulations import (
     ACTS,
@@ -161,6 +162,61 @@ class AnnexSectionTests(SimpleTestCase):
         self.assertNotIn(INSPIRE_DIRECTIVE.celex, named_acts("Which standards does the MMTIS regulation name?"))
 
 
+SSTP = next(act for act in ACTS if act.celex == "32013R0885")
+SRTI = next(act for act in ACTS if act.celex == "32013R0886")
+
+
+class ItsPriorityActionActsTests(SimpleTestCase):
+    """Issue #742: the SSTP and SRTI delegated acts, numbered number-first (885/2013) as acts before 2015."""
+
+    def test_named_by_short_name_and_number(self):
+        self.assertEqual(named_acts("Which data must be published under SSTP?"), [SSTP.celex])
+        self.assertEqual(named_acts("What does Regulation 885/2013 require from parking operators?"), [SSTP.celex])
+        self.assertEqual(named_acts("Which events does the SRTI regulation list?"), [SRTI.celex])
+        self.assertEqual(named_acts("What does Delegated Regulation No 886/2013 say?"), [SRTI.celex])
+        self.assertNotIn(SRTI.celex, named_acts("What does Regulation 1886/2013 say?"))
+
+    def test_year_first_numbers_still_name_their_acts(self):
+        self.assertIn(ACTS[0].celex, named_acts("What does Regulation 2017/1926 require?"))
+        self.assertIn(INSPIRE_DIRECTIVE.celex, named_acts("Which data does Directive 2007/2/EC cover?"))
+
+    def test_the_subject_in_the_act_name_names_the_act(self):
+        # Issue #746: the words after "on" in the act's name, in any case, with spaces or any hyphen, plural.
+        for subject in (
+            "safety related traffic information",
+            "Safety-Related Traffic Information",
+            "safety‑related traffic information",
+            "safety-related traffic informations",
+        ):
+            question = f"Where do I find {subject} from all around Europe?"
+            with self.subTest(question=question):
+                self.assertEqual(named_acts(question), [SRTI.celex])
+                self.assertIn("EU legislation", parse_question_to_semantic_query(question).candidate_standards)
+        self.assertEqual(named_acts("Where are data on safe and secure truck parking areas?"), [SSTP.celex])
+
+    def test_part_of_a_subject_does_not_name_the_act(self):
+        for question in ("Where do I find real-time traffic information?", "Is traffic information in DATEX II?"):
+            with self.subTest(question=question):
+                self.assertEqual(named_acts(question), [])
+                self.assertNotIn("EU legislation", parse_question_to_semantic_query(question).candidate_standards)
+        self.assertEqual(named_acts("Is non-safety-related traffic information covered?"), [])
+
+    def test_the_question_without_the_act_names_keeps_what_it_asks(self):
+        self.assertEqual(
+            without_act_names("Where do I find Safety-Related Traffic Information and what data format is used?"),
+            "Where do I find and what data format is used?",
+        )
+        self.assertEqual(without_act_names("Which metadata does MMTIS require?"), "Which metadata does require?")
+        self.assertEqual(without_act_names("Where do I find real-time traffic information?"), "Where do I find real-time traffic information?")
+
+    def test_articles_parse(self):
+        for act, last_article in ((SSTP, "art_10"), (SRTI, "art_11")):
+            with self.subTest(act=act.celex):
+                anchors = {s.anchor for s in parse_act(act.path.read_bytes())}
+                self.assertIn("art_1", anchors)
+                self.assertIn(last_article, anchors)
+
+
 @override_settings(EMBEDDING_BACKEND="hash")
 class IndexActTests(TestCase):
     def test_index_is_skipped_when_the_file_is_unchanged(self):
@@ -181,6 +237,12 @@ class IndexActTests(TestCase):
 
 
 class LegislationScopeTests(SimpleTestCase):
+    def setUp(self):
+        # The parse looks up which labels are function words in the database; these tests need no database.
+        patcher = patch("helpdesk.services.retrieval_gateway._alias_lexemes", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_questions_naming_an_act_get_the_legislation_scope(self):
         for question in [
             "What is a NAP?",
@@ -332,6 +394,12 @@ class StoredVocabularyTests(SimpleTestCase):
 
 
 class LegislationTermScopeTests(SimpleTestCase):
+    def setUp(self):
+        # The parse looks up which labels are function words in the database; these tests need no database.
+        patcher = patch("helpdesk.services.retrieval_gateway._alias_lexemes", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_defined_terms_are_found(self):
         self.assertEqual(legislation_terms_in("Who is a data holder?"), ["data holder"])
         self.assertEqual(legislation_terms_in("What does ITS mean?"), ["ITS"])

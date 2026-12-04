@@ -8,7 +8,13 @@
  */
 
 import React from "react";
-import { citationDisplayName, groupCitationsBySource } from "../citationLabels";
+import {
+  citationDisplayName,
+  groupCitationsBySource,
+  isRefusal,
+  REFUSAL_SOURCES_NOTE,
+  sourceListHeading,
+} from "../citationLabels";
 import GeneratedExampleBlock from "./GeneratedExample";
 import AnswerBody from "./AnswerBody";
 import { copiedAnswerText } from "./answerText";
@@ -177,7 +183,8 @@ export default function ReadOnlyQuestionDisplay({
                   </div>
                   {turn.answer.citations.length > 0 && (
                     <>
-                      <p className="tiny"><strong>Evidence list</strong></p>
+                      <p className="tiny"><strong>{sourceListHeading(turn.answer)}</strong></p>
+                      {isRefusal(turn.answer) && <p className="tiny muted">{REFUSAL_SOURCES_NOTE}</p>}
                       <ul>
                         {groupCitationsBySource(turn.answer.citations).map((group) => (
                           <li key={`${turn.id}-${group.primary.chunkId}`}>

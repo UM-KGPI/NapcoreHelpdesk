@@ -91,6 +91,12 @@ FRENCH = "Quelles métadonnées les détenteurs de données doivent-ils fournir 
 
 
 class ParseQuestionTests(SimpleTestCase):
+    def setUp(self):
+        # The parse looks up which labels are function words in the database; these tests need no database.
+        patcher = patch("helpdesk.services.retrieval_gateway._alias_lexemes", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch("helpdesk.services.llm_generator.english_search_query", return_value=ENGLISH)
     def test_the_english_rendering_is_parsed_when_the_question_as_asked_matches_nothing(self, _english):
         from helpdesk.api.views import _parse_question
@@ -159,6 +165,12 @@ class SuppliedRenderingTests(SimpleTestCase):
 
 
 class AccentedWordTests(SimpleTestCase):
+    def setUp(self):
+        # The parse looks up which labels are function words in the database; these tests need no database.
+        patcher = patch("helpdesk.services.retrieval_gateway._alias_lexemes", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_accented_words_are_kept_whole(self):
         terms = parse_question_to_semantic_query(text=FRENCH).original_terms
         self.assertIn("métadonnées", terms)

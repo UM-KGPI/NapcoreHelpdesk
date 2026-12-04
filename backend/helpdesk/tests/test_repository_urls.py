@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from django.test import SimpleTestCase
 
-from helpdesk.services.repository_urls import canonical_repository_url
+from helpdesk.services.repository_urls import canonical_repository_url, file_key
 
 SIRI = "https://github.com/TransmodelEcosystem/SIRI"
 OPRA = "https://github.com/TransmodelEcosystem/OpRa"
@@ -45,3 +45,19 @@ class CanonicalRepositoryUrlTests(SimpleTestCase):
         )
         self.assertEqual(canonical_repository_url("https://example.org/repo/"), "https://example.org/repo")
         self.assertEqual(canonical_repository_url("not a url/"), "not a url")
+
+
+class FileKeyTests(SimpleTestCase):
+    def test_the_same_path_in_two_repositories_is_two_files(self):
+        self.assertNotEqual(file_key(SIRI, "README.md"), file_key(OPRA, "README.md"))
+
+    def test_spellings_of_one_repository_are_one_file(self):
+        self.assertEqual(
+            file_key("https://github.com/SIRI-CEN/SIRI", "a.xsd"),
+            file_key("https://github.com/transmodelecosystem/siri/blob/abc/a.xsd", "a.xsd"),
+        )
+
+    def test_no_repository_falls_back_to_the_path_alone(self):
+        self.assertEqual(file_key("", "README.md"), ("", "README.md"))
+        self.assertEqual(file_key(None, "README.md"), ("", "README.md"))
+        self.assertEqual(file_key(None, None), ("", ""))

@@ -235,6 +235,9 @@ class FAQVersion(TimestampedModel):
     confidence = models.FloatField(default=0.85)
     review_required = models.BooleanField(default=False)
     is_published = models.BooleanField(default=True)
+    # True: the answer API serves this text and its citations as stored when the entry matches (no retrieval,
+    # no model call). False: the stored text is only a hint for a generated answer (see views.py).
+    serve_as_written = models.BooleanField(default=False)
 
     class Meta:
         ordering = ["faq_entry", "-version"]
@@ -515,3 +518,29 @@ class ConceptVector(TimestampedModel):
 
     def __str__(self):
         return f"ConceptVector({self.concept_id})"
+
+
+class StandardCard(TimestampedModel):
+    """The "about" text of one standard, cut verbatim from its own source by code (services/standard_card.py).
+
+    One row per standard. A question that names two or more standards gets these texts as extra evidence blocks.
+    The row records where the text comes from (repository or page URL, path, commit, heading) so the citation is the
+    real README or page. No model writes it.
+    """
+
+    standard = models.CharField(max_length=64, unique=True)  # the scope name: "NeTEx", "DATEX II"
+    repository_url = models.URLField(max_length=512)
+    commit_sha = models.CharField(max_length=64)
+    source_path = models.CharField(max_length=512)
+    # The link of a page that is not a repository file; empty for a README, whose link is built from repository, commit and path.
+    source_url = models.URLField(max_length=512, blank=True)
+    heading = models.CharField(max_length=512)
+    doc_type = models.CharField(max_length=32, default="docs", blank=True)
+    text = models.TextField()  # the heading, a blank line, the section as the source has it
+    text_hash = models.CharField(max_length=64)
+
+    class Meta:
+        ordering = ["standard"]
+
+    def __str__(self):
+        return f"StandardCard({self.standard}, {self.repository_url} {self.source_path})"

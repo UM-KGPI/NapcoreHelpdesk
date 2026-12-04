@@ -33,6 +33,9 @@ export interface AnswerTrace {
   requestId: string;
   questionEventId: string;
   matchedFaqEntryId: string | null;
+  servedAsWritten?: boolean;
+  faqSubjectVeto?: boolean;
+  controllerRoute?: string | null;
   retrievalEventIds: string[];
   evidenceLinkIds?: string[];
   provenanceIds?: string[];
@@ -91,6 +94,8 @@ export interface AnswerTrace {
   llmAnswerValidated?: boolean | null;
   /** The text left out next to a block from the schema (it failed validation and could not be kept); null otherwise. */
   llmDroppedAnswer?: string | null;
+  /** True when no draft survived the checks next to a block from the schema and the fixed text stands in. */
+  llmFixedTextForRejected?: boolean;
   /** For a question not in English: the checked English answer and how its rendering into the question's language went. */
   llmAnswerRendering?: {
     language: string;
@@ -102,6 +107,10 @@ export interface AnswerTrace {
     piecesReturned?: number | null;
     placedByParagraph?: boolean;
     marksMovedFromMidSentence?: number;
+    /** Pieces that had a citation mark in the middle, sent to the translation in place. */
+    piecesWithMidSentenceMark?: number;
+    /** Of those, the pieces whose marks did not come back intact and were put at the end; null when not translated. */
+    piecesMarksAtEnd?: number | null;
     monitor?: Record<string, string[]> | null;
   } | null;
   /** The answer check by sentence: per draft, each removed sentence with its reason and the passage ids it was judged against. */
@@ -408,9 +417,21 @@ export interface HarvestSource {
   ontology: { key: string; graphUri: string; version: string | null; lastLoadedAt: string | null } | null;
 }
 
+// A source checked nightly for changes, not harvested from the editor (DATEX II).
+export interface SourceCheck {
+  name: string;
+  portalUrl: string;
+  version: string;
+  lastCheckedAt: string | null;
+  result: "unchanged" | "changed" | "failed" | null;
+  summary: string | null;
+  note: string;
+}
+
 export interface SourcesResponse {
   requestId: string;
   sources: HarvestSource[];
+  checks: SourceCheck[];
 }
 
 export interface HarvestSourceRow {

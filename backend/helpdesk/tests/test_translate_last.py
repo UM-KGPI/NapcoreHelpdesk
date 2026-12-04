@@ -187,8 +187,9 @@ class PiecesTests(SimpleTestCase):
         merged = {1: "SIRI poroča `Delay` vožnje, podano v sekundah.", 3: "**Storitve:**", 4: "Stop Monitoring.", 5: "ET."}
         text, by_paragraph = g._assembled(pieces, tail, merged)
         self.assertTrue(by_paragraph)
-        self.assertEqual(_marks(text), _marks(TWO_PARAGRAPHS))
-        self.assertTrue(text.startswith("SIRI poroča `Delay` vožnje, podano v sekundah [E1] [E1] [E2]."))
+        # The mark of both sentences stands once where they were joined.
+        self.assertEqual(_marks(text), ["[E1]", "[E2]", "[E3]", "[E4]"])
+        self.assertTrue(text.startswith("SIRI poroča `Delay` vožnje, podano v sekundah [E1] [E2]."))
 
     def test_a_mark_in_the_middle_of_a_sentence_goes_to_its_end(self):
         english = "It covers Stop Monitoring [E1]; and Vehicle Monitoring [E2]."
@@ -197,6 +198,30 @@ class PiecesTests(SimpleTestCase):
         self.assertEqual(pieces[0]["moved"], 1)
         text, _ = g._assembled(pieces, "", {1: "Pokriva Stop Monitoring in Vehicle Monitoring."})
         self.assertEqual(text, "Pokriva Stop Monitoring in Vehicle Monitoring [E1] [E2].")
+
+    def test_a_mark_in_the_middle_stays_where_the_translation_puts_it(self):
+        english = "The `Name` is shown in [E1] and its `LineType` in [E1], so the line is described [E2]."
+        pieces, _ = g._pieces(english)
+        self.assertEqual(pieces[0]["inner"], ["[E1]", "[E1]"])
+        self.assertEqual(pieces[0]["marked"], "The `Name` is shown in [E1] and its `LineType` in [E1], so the line is described.")
+        line = "`Name` je prikazan v [E1] in njegov `LineType` v [E1], zato je linija opisana."
+        text, _ = g._assembled(pieces, "", {1: line})
+        self.assertEqual(text, "`Name` je prikazan v [E1] in njegov `LineType` v [E1], zato je linija opisana [E2].")
+        self.assertEqual(g._placed(pieces[0], line)[1], False)
+
+    def test_marks_that_do_not_come_back_intact_fall_back_to_the_end(self):
+        english = "The `Name` is shown in [E1] and its `LineType` in [E2], so the line is described [E3]."
+        pieces, _ = g._pieces(english)
+        for line in ("`Name` je prikazan v in `LineType` v, zato je linija opisana.",
+                     "`Name` je prikazan v [E2] in `LineType` v [E1], zato je linija opisana.",
+                     "`Name` je prikazan v [E1] in `LineType` v [E2] [E2], zato je linija opisana."):
+            text, fell_back = g._placed(pieces[0], line)
+            self.assertTrue(fell_back)
+            self.assertEqual(_marks(text), ["[E1]", "[E2]", "[E3]"])
+
+    def test_the_same_mark_twice_in_a_row_stands_once(self):
+        self.assertEqual(g._with_marks("Besedilo.", ["[E1]", "[E1]", "[E2]"]), "Besedilo [E1] [E2].")
+        self.assertEqual(g._placed({"marks": ["[E1]", "[E1]"], "inner": ["[E1]"]}, "Besedilo v [E1].")[0], "Besedilo v [E1].")
 
     def test_abbreviations_do_not_cut_a_sentence(self):
         pieces, _ = g._pieces("A stop (e.g. a quay) is a place [E1]. The next one [E2].")
@@ -296,7 +321,7 @@ class AnswerPathTests(SimpleTestCase):
         self.assertEqual(render.call_count, 2)
         self.assertIn("lines 1 to 5", render.call_args_list[1].args[0][0]["content"])
         self.assertTrue(done["rendering"]["placedByParagraph"])
-        self.assertEqual(_marks(done["answer"]), _marks(TWO_PARAGRAPHS))
+        self.assertEqual(_marks(done["answer"]), ["[E1]", "[E2]", "[E3]", "[E4]"])
 
     def test_a_matching_second_attempt_is_placed_by_piece(self, _validate, _example):
         short = _numbered(TWO_PARAGRAPHS_SL[:4])

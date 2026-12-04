@@ -4,7 +4,7 @@
  * row per source and its [E#] markers, the note when no valid example could be generated, and the
  * legal context.
  */
-import { citationDisplayName, groupCitationsBySource } from "../citationLabels";
+import { citationDisplayName, groupCitationsBySource, sourceListHeading } from "../citationLabels";
 import type { QuestionEventDetail } from "../types";
 import AnswerBody from "./AnswerBody";
 import GeneratedExampleBlock from "./GeneratedExample";
@@ -13,7 +13,8 @@ import LegalContext from "./LegalContext";
 type StoredAnswer = Pick<
   QuestionEventDetail,
   "answer" | "citations" | "generatedExample" | "schemaStructure" | "legalContext"
->;
+> &
+  Partial<Pick<QuestionEventDetail, "mode">>;
 
 export default function AnswerDetail({ detail }: { detail: StoredAnswer }) {
   return (
@@ -21,7 +22,7 @@ export default function AnswerDetail({ detail }: { detail: StoredAnswer }) {
       <AnswerBody text={detail.answer} example={detail.generatedExample} structure={detail.schemaStructure} />
       {detail.citations.length > 0 && (
         <>
-          <p className="tiny"><strong>Evidence</strong></p>
+          <p className="tiny"><strong>{sourceListHeading(detail)}</strong></p>
           <ul>
             {groupCitationsBySource(detail.citations).map((group) => (
               <li key={`${group.primary.chunkId}-${group.primary.sourcePath}`}>

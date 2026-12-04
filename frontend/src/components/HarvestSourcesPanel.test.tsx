@@ -19,6 +19,17 @@ const SOURCES: SourcesResponse = {
       ontology: { key: "mobilitydcat-ap", graphUri: "https://napcore.eu/graph/standards/mobilitydcat-ap", version: null, lastLoadedAt: null },
     },
   ],
+  checks: [
+    {
+      name: "DATEX II",
+      portalUrl: "https://docs.datex2.eu",
+      version: "3.7",
+      lastCheckedAt: "2026-11-29T03:31:00Z",
+      result: "changed",
+      summary: "2 pages added",
+      note: "Checked nightly, not harvested here: re-indexing DATEX II is a reviewed step on a development machine.",
+    },
+  ],
 };
 
 const FINISHED: HarvestJobResponse = {
@@ -72,6 +83,28 @@ describe("HarvestSourcesPanel", () => {
     expect(screen.getByText("mobilitydcat-ap 3.0.0: loaded")).toBeTruthy();
     // The list is reloaded after the harvest to show the new index state.
     await waitFor(() => expect(client.listSources).toHaveBeenCalledTimes(2));
+  });
+
+  it("shows the DATEX II check without a harvest button", async () => {
+    const client = { listSources: vi.fn().mockResolvedValue(SOURCES) } as unknown as HelpdeskApiClient;
+
+    render(<HarvestSourcesPanel client={client} token="t" />);
+
+    expect(await screen.findByRole("link", { name: "DATEX II" })).toBeTruthy();
+    expect(screen.getByText("(v3.7)")).toBeTruthy();
+    expect(screen.getByText(/: changed, 2 pages added/)).toBeTruthy();
+    expect(screen.getByText(/not harvested here/)).toBeTruthy();
+    // Only the harvestable source has a button.
+    expect(screen.getAllByRole("button", { name: "Harvest & index" })).toHaveLength(1);
+  });
+
+  it("says so when DATEX II was never checked", async () => {
+    const never = { ...SOURCES, checks: [{ ...SOURCES.checks[0], lastCheckedAt: null, result: null, summary: null }] };
+    const client = { listSources: vi.fn().mockResolvedValue(never) } as unknown as HelpdeskApiClient;
+
+    render(<HarvestSourcesPanel client={client} token="t" />);
+
+    expect(await screen.findByText("Not checked yet")).toBeTruthy();
   });
 
   it("reports a skipped harvest when another one holds the lock", async () => {

@@ -5,14 +5,17 @@ Wraps long-running operations (repository refresh, semantic clustering) that
 can be dispatched via a task queue rather than blocking an API request.
 
 Requirements & design: Andrej Tibaut, Sara Guerra de Oliveira (UM KGPI)
-Created: 2026-03-28  |  Modified: 2026-11-03
+Created: 2026-03-28  |  Modified: 2026-11-28
 """
 
 from __future__ import annotations
 
+import logging
+
 from celery import shared_task
 from django.conf import settings
 
+from helpdesk.services.datex_check import check_and_record
 from helpdesk.services.source_refresh import SourceRefreshError, refresh_all_sources
 from helpdesk.services.semantic_clustering import build_semantic_clusters
 
@@ -48,6 +51,20 @@ def _refresh_concept_vectors() -> None:
         logging.getLogger(__name__).warning("concept vectors not rebuilt after the refresh", exc_info=True)
 
 
+def _check_datex() -> None:
+    """Look for changes at the DATEX II portal and record the result (services/datex_check.py).
+
+    A check only reports: it never indexes, and neither a change nor a failure fails the nightly task, whose
+    outcome stays that of the git sources."""
+    if not settings.DATEX_CHECK_ENABLED:
+        return
+    try:
+        result = check_and_record()
+        logging.getLogger(__name__).info("DATEX II check: %s: %s", result.status, result.summary())
+    except Exception:
+        logging.getLogger(__name__).warning("DATEX II check not run", exc_info=True)
+
+
 @shared_task(name="helpdesk.refresh_source_indexes")
 def refresh_source_indexes() -> dict:
     """Scheduled refresh of every indexed standards repository (see services/source_refresh.py).
@@ -58,6 +75,7 @@ def refresh_source_indexes() -> dict:
 
     result = refresh_all_sources()
     _refresh_concept_vectors()
+    _check_datex()
     if result["status"] in {"partial", "failed"}:
         failures = {name: row.get("error", "unknown error") for name, row in result["results"].items() if row["status"] != "ok"}
         raise SourceRefreshError(f"Source refresh {result['status']}: {failures or result.get('reason')}")

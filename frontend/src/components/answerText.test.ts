@@ -48,6 +48,18 @@ describe("copiedAnswerText", () => {
     expect(text.indexOf("Evidence list:")).toBeLessThan(text.indexOf("Legal context:"));
   });
 
+  it("copies a refusal's sources under the searched-passages heading", async () => {
+    const { copiedAnswerText } = await import("./answerText");
+    const answer = {
+      mode: "abstain",
+      abstained: true,
+      citations: [{ repositoryUrl: "https://github.com/TransmodelEcosystem/NeTEx", commitSha: "abc", sourcePath: "xsd/a.xsd", chunkId: "c1" }],
+    } as never;
+    const text = copiedAnswerText("The sources do not answer this question.", answer);
+    expect(text).toContain("\n\nPassages that were searched:\n- ");
+    expect(text).not.toContain("Evidence list");
+  });
+
   it("leaves out empty sections", async () => {
     const { copiedAnswerText } = await import("./answerText");
     expect(copiedAnswerText("Only text.", { citations: [], legalContext: [] } as never)).toBe("Only text.");

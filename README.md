@@ -3,7 +3,7 @@
 NAPCORE Helpdesk is a FAQ-first, RAG-fallback helpdesk for transport standards.
 It answers user questions from approved standards repositories, provides evidence and citations, and supports a human editorial workflow before publication.
 
-This repository holds the source of version 0.97.306 (28 November 2026) as a single snapshot. The running
+This repository holds the source of version 0.97.330 (3 December 2026) as a single snapshot. The running
 service is at <https://kgpi.fgpa.um.si/napcore-helpdesk/>.
 
 ## What this repository contains
@@ -16,10 +16,13 @@ service is at <https://kgpi.fgpa.um.si/napcore-helpdesk/>.
 
 ## Architecture at a glance
 
-The runtime uses a split LLM path:
+The runtime uses the language model in two places:
 
-- Controller path: intent detection, route selection, and constrained query planning
+- Controller path: when a published FAQ entry matches the question, it decides whether that entry answers it or a new answer is composed
 - Narration path: grounded answer composition from evidence and citations
+
+Reading the question (the standards it asks about, its concepts and what kind of question it is) is done in code;
+a question not in English is first given an English rendering by the model.
 
 ![C4 System Context](docs/diagrams/c4-system-context.svg)
 

@@ -3,6 +3,7 @@ removed with its marks, and the answer is written again only when too little rem
 
 from __future__ import annotations
 
+import json
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, override_settings
@@ -41,6 +42,8 @@ CHUNKS = [
 GOOD_1 = "A `StopPlace` contains `Quay` elements [E1]."
 GOOD_2 = "A `Line` has a `PublicCode` [E2]."
 BAD = "A `Platform` is the place where trains stop [E1]."
+# An honest non-answer: no identifier, so the specificity check alone would reject it as generic.
+NON_ANSWER = "The evidence blocks do not say how a stop place records its opening hours, so they cannot answer this."
 SETTINGS = dict(
     LLM_ENABLED=True,
     LLM_PROVIDER="openai-compatible",
@@ -173,6 +176,31 @@ class NonStreamingTests(SimpleTestCase):
         self.assertEqual(fixed.call_args.args[0], PARTLY_CONFIRMED_NOTE)
         self.assertEqual(fixed.call_args.kwargs["english_question"], QUESTION)
 
+    def test_a_draft_that_says_the_evidence_does_not_answer_is_served_without_identifiers(self, _lang, _check):
+        def draft(**kwargs):
+            kwargs["signals"]["evidence_answers_question"] = False
+            return NON_ANSWER
+
+        with patch("helpdesk.services.llm_generator._generate_answer_text", side_effect=draft) as gen:
+            result = generate_answer_llm(question=QUESTION, chunks=CHUNKS)
+        self.assertEqual(gen.call_count, 1)
+        self.assertEqual(result["answer"], NON_ANSWER)
+        self.assertFalse(result["evidence_answers_question"])
+        self.assertIsNone(result["rejection_reason"])
+
+    def test_the_same_text_claiming_to_answer_is_still_rejected_as_generic(self, _lang, _check):
+        drafts = iter([NON_ANSWER, GOOD_1])
+
+        def draft(**kwargs):
+            kwargs["signals"]["evidence_answers_question"] = True
+            return next(drafts)
+
+        with patch("helpdesk.services.llm_generator._generate_answer_text", side_effect=draft) as gen:
+            result = generate_answer_llm(question=QUESTION, chunks=CHUNKS)
+        self.assertEqual(gen.call_count, 2)
+        self.assertIn("generic language", result["rejection_reason"])
+        self.assertEqual(result["answer"], GOOD_1)
+
     @override_settings(ANSWER_CHECK_BY_SENTENCE_ENABLED=False)
     def test_the_setting_off_rejects_the_whole_draft_as_before(self, _lang, _check):
         with patch("helpdesk.services.llm_generator._generate_answer_text", side_effect=[f"{GOOD_1} {BAD}", f"{GOOD_1} {BAD}"]) as gen:
@@ -208,6 +236,14 @@ class StreamingTests(SimpleTestCase):
         self.assertEqual(done["answer"], "".join(tokens))
         self.assertNotIn("Platform", done["answer"])
         self.assertEqual(len(done["sentence_check"]["drafts"]), 2)
+
+    def test_the_stream_serves_a_draft_that_says_the_evidence_does_not_answer(self, _lang, _check):
+        raw = json.dumps({"answer": NON_ANSWER, "citations_used": [], "evidence_answers_question": False})
+        with patch("helpdesk.services.llm_generator._stream_request_chat_completion", return_value=iter([raw])):
+            events = list(stream_answer_llm(question=QUESTION, chunks=CHUNKS))
+        self.assertNotIn(("status", "retrying"), events)
+        self.assertEqual(events[-1][1]["answer"], NON_ANSWER)
+        self.assertFalse(events[-1][1]["evidence_answers_question"])
 
     def test_the_stream_refusal(self, _lang, _check):
         with patch("helpdesk.services.llm_generator._stream_request_chat_completion", side_effect=[iter([BAD]), iter([BAD])]):

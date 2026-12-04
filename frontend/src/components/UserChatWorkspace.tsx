@@ -14,7 +14,14 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 import type { AnswerResponse } from "../types";
-import { citationDisplayName, citationMarker, groupCitationsBySource } from "../citationLabels";
+import {
+  citationDisplayName,
+  citationMarker,
+  groupCitationsBySource,
+  isRefusal,
+  REFUSAL_SOURCES_NOTE,
+  sourceListHeading,
+} from "../citationLabels";
 import GeneratedExampleBlock from "./GeneratedExample";
 import AnswerBody from "./AnswerBody";
 import { blockText, copiedAnswerText } from "./answerText";
@@ -153,7 +160,7 @@ export default function UserChatWorkspace(props: UserChatWorkspaceProps) {
       lines.push(turn.text || "");
       if (turn.answer && turn.answer.citations.length > 0) {
         lines.push("");
-        lines.push("### Evidence list");
+        lines.push(`### ${sourceListHeading(turn.answer)}`);
         turn.answer.citations.forEach((citation, index) => {
           lines.push(
             `- ${citationMarker(citation, index)} ${citationDisplayName(citation)} | ${citation.sourcePath} | ${citation.repositoryUrl}`
@@ -359,7 +366,8 @@ export default function UserChatWorkspace(props: UserChatWorkspaceProps) {
                   </div>
                   {turn.answer.citations.length > 0 && (
                     <>
-                      <p className="tiny"><strong>Evidence list</strong></p>
+                      <p className="tiny"><strong>{sourceListHeading(turn.answer)}</strong></p>
+                      {isRefusal(turn.answer) && <p className="tiny muted">{REFUSAL_SOURCES_NOTE}</p>}
                       <ul>
                         {groupCitationsBySource(turn.answer.citations).map((group) => (
                           <li key={`${turn.id}-${group.primary.chunkId}`}>

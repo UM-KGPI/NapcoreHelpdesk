@@ -52,7 +52,7 @@ from helpdesk.services.editorial_workflow import (
 from helpdesk.services.controller_llm import ControllerLLMError, decide_route_with_controller_llm
 from helpdesk.services.evidence_mapper import map_evidence
 from helpdesk.services.event_logger import log_question_event
-from helpdesk.services.faq_matcher import match_faq
+from helpdesk.services.faq_matcher import faq_subject_veto, match_faq
 from helpdesk.services.faq_publication import publish_queue_item_to_faq
 from helpdesk.services.fixed_text_language import in_question_language
 from helpdesk.services.grounded_generator import generate_answer
@@ -160,6 +160,18 @@ def _citation_title(source_path: str) -> dict:
     return {"title": title} if title else {}
 
 
+def _qualify_faq_match(faq_match, min_confidence: float, question: str, english_question: str | None):
+    """(whether the FAQ match qualifies, whether the subject check vetoed it). Both answer endpoints use it.
+
+    A match qualifies at the confidence floor and with a matching scope. A serve_as_written entry about the
+    Helpdesk itself (no standards scope) does not qualify when the question names a standard: it would
+    otherwise be served verbatim for a question about that standard (faq_subject_veto).
+    """
+    qualifies = bool(faq_match and faq_match["confidence"] >= min_confidence and faq_match.get("scope_match", True))
+    vetoed = qualifies and faq_subject_veto(faq_match, question, english_question)
+    return qualifies and not vetoed, vetoed
+
+
 def _parse_question(question: str, requested_scope: list[str] | None):
     """(semantic query, English rendering or None, the text the semantic query was parsed from).
 
@@ -187,8 +199,14 @@ def _parse_strength(semantic_query) -> tuple[int, bool]:
     """What a parse found, compared scopes first: (how many scopes it names, matches a concept).
 
     A count, not a yes/no: "nationalen Zugangspunkt" gives the German question the NAPCORE scope, and only
-    the English rendering ("national access point", a term the acts define) adds the EU legislation."""
-    return len(semantic_query.candidate_standards), semantic_query.core_concept != UNKNOWN_CONCEPT_SENTINEL
+    the English rendering ("national access point", a term the acts define) adds the EU legislation.
+
+    A concept matched is a core concept or a standard the ontology discovered for the question: the abstention
+    rules (has_scope_hint) count both, and a question with function-word concepts only has the second."""
+    return (
+        len(semantic_query.candidate_standards),
+        semantic_query.core_concept != UNKNOWN_CONCEPT_SENTINEL or bool(semantic_query.discovered_standards),
+    )
 
 
 def _min_evidence_results() -> int:
@@ -265,6 +283,14 @@ def _without_lack_sentences(answer_text: str) -> str:
         text = text.replace("\x00", block, 1)
     text = re.sub(r"[ \t]+\n", "\n", text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _no_draft_survived(generated: dict, dropped_answer: str | None) -> bool:
+    """Whether the text next to a block from the schema is empty because every draft was rejected (the sentence
+    check refused both, or the unvalidated text was dropped), not because the text had nothing to add."""
+    if dropped_answer is not None:
+        return True
+    return ((generated or {}).get("sentence_check") or {}).get("outcome") == "refused"
 
 
 def _keeps_unvalidated_text(answer_text: str, citations: list[dict], chunks: list[dict], shown_fragment: str) -> bool:
@@ -652,8 +678,22 @@ def _drop_markers_without_citation(answer_text: str, citations: list[dict]) -> s
     return re.sub(r"[ \t]*\[E(\d+)\]", _keep_if_cited, answer_text)
 
 
+def _repository_of_citation(citation: dict) -> str:
+    """The repository a citation points into: its link up to /blob/ or /tree/, else the link without query and fragment.
+
+    A citation's repositoryUrl is the final link to the file, so the repository is the part before the file.
+    Empty when the citation carries no link.
+    """
+
+    url = str(citation.get("repositoryUrl") or "").strip()
+    for marker in ("/blob/", "/tree/"):
+        if marker in url:
+            return url.split(marker, 1)[0].rstrip("/").lower()
+    return url.split("#", 1)[0].split("?", 1)[0].rstrip("/").lower()
+
+
 def _merge_citations_of_same_source(answer_text: str, citations: list[dict]) -> tuple[str, list[dict]]:
-    """Give each source file one citation and renumber the answer's [E#] markers to match.
+    """Give each source file (repository and path) one citation and renumber the answer's [E#] markers to match.
 
     Two evidence blocks are often passages of the same file; the prompt numbers them [E1]
     and [E2], but the reader needs one reference per file. The merged citation keeps the
@@ -664,10 +704,12 @@ def _merge_citations_of_same_source(answer_text: str, citations: list[dict]) -> 
         return answer_text, citations
 
     merged: list[dict] = []
-    first_index_of_source: dict[str, int] = {}
+    first_index_of_source: dict[tuple[str, str], int] = {}
     new_index: dict[int, int] = {}
     for old_index, citation in enumerate(citations, start=1):
-        source = str(citation.get("sourcePath", "")).strip() or f"#{old_index}"
+        path = str(citation.get("sourcePath", "")).strip()
+        # The same path in two repositories (README.md of NeTEx and of SIRI) is two files.
+        source = (_repository_of_citation(citation), path) if path else ("", f"#{old_index}")
         if source not in first_index_of_source:
             merged.append({**citation, "label": f"E{len(merged) + 1}"})
             first_index_of_source[source] = len(merged)
@@ -700,11 +742,16 @@ def _inject_evidence_markers_if_missing(answer_text: str, citations: list[dict])
         return answer_text  # Already has markers, skip injection
 
     # If answer lacks markers despite having citations, inject top citation after first sentence
-    first_sentence_match = re.search(r'([.!?]+)', answer_text)
-    if first_sentence_match and len(citations) > 0:
+    # A sentence ends at ./!/? followed by whitespace or the end. A "." inside a
+    # token ("3.0", "v3.7", "kgpi.fgpa.um.si") is not an end, nor is the "." of a list number ("1." at the
+    # start of a line).
+    for first_sentence_match in re.finditer(r'[.!?]+(?=\s|$)', answer_text):
+        line_start = answer_text.rfind("\n", 0, first_sentence_match.start()) + 1
+        if re.fullmatch(r'\s*\d+\.', answer_text[line_start:first_sentence_match.end()]):
+            continue
         insertion_point = first_sentence_match.end()
         marker = " [E1]"
-        answer_text = answer_text[:insertion_point] + marker + answer_text[insertion_point:]
+        return answer_text[:insertion_point] + marker + answer_text[insertion_point:]
 
     return answer_text
 
@@ -1300,6 +1347,7 @@ class QuestionAnswerView(APIView):
         abstention_reason = None
         generated_example = None
         dropped_answer = None
+        fixed_text_for_rejected = False
         presence = []
         schema_structure = None
         review_required = True
@@ -1339,17 +1387,21 @@ class QuestionAnswerView(APIView):
             semantic_fallback = "AMBIGUOUS_CORE_CONCEPT"
 
         faq_match = match_faq(question=question, scope=effective_scope)
-        qualifying_faq_match = bool(
-            faq_match
-            and faq_match["confidence"] >= faq_min_confidence
-            and faq_match.get("scope_match", True)
+        qualifying_faq_match, faq_subject_vetoed = _qualify_faq_match(
+            faq_match, faq_min_confidence, question, english_question
         )
 
         # Optional controller model can veto the FAQ route in favour of RAG. Its
         # decision only matters when a qualifying FAQ match exists, so the
         # controller LLM call is skipped entirely otherwise. Any failure falls
-        # back to the current deterministic flow.
-        if qualifying_faq_match and controller_profile == "llm-ready":
+        # back to the current deterministic flow. An entry flagged serve_as_written
+        # is not put to the controller: it never sees the entry, only the question,
+        # and would send a question about the Helpdesk itself to RAG as "novel".
+        if (
+            qualifying_faq_match
+            and not faq_match.get("serve_as_written")
+            and controller_profile == "llm-ready"
+        ):
             try:
                 controller_decision = decide_route_with_controller_llm(
                     question=question,
@@ -1360,7 +1412,20 @@ class QuestionAnswerView(APIView):
             except ControllerLLMError:
                 controller_route = None
 
-        if qualifying_faq_match and controller_route != "rag":
+        serve_as_written = bool(
+            qualifying_faq_match and controller_route != "rag" and faq_match.get("serve_as_written")
+        )
+
+        if serve_as_written:
+            # The entry is marked to be served as written (its facts are not in the index, so a generated answer
+            # would lose them): the stored answer and citations as they are, no retrieval, no model call.
+            mode = QuestionEvent.MODE_FAQ
+            matched_faq_entry_id = faq_match["faq_entry_id"]
+            answer_text = faq_match["answer"]
+            confidence = faq_match["confidence"]
+            review_required = faq_match["review_required"]
+            citations = list(faq_match["citations"])
+        elif qualifying_faq_match and controller_route != "rag":
             # FAQ match identifies the intent and scope. Run retrieval + LLM to
             # produce a grounded answer enriched from actual source evidence.
             # The stored FAQ answer is passed as a directional hint to the LLM.
@@ -1593,6 +1658,12 @@ class QuestionAnswerView(APIView):
                     # The block from the schema is the answer; the text had nothing to add.
                     policy = {"allowed": True, "reason": None, "review_required": False}
                     citations = []
+                    if _no_draft_survived(generated, dropped_answer):
+                        # Every draft was rejected: the block stands, with the fixed text instead of an empty one.
+                        answer_text = in_question_language(
+                            INSUFFICIENT_EVIDENCE_MESSAGE, question=question, english_question=english_question
+                        )
+                        fixed_text_for_rejected = True
                 else:
                     policy = evaluate_policy(answer_text=answer_text, citations=citations)
                 if not policy["allowed"]:
@@ -1712,6 +1783,9 @@ class QuestionAnswerView(APIView):
             "requestId": request_id,
             "questionEventId": str(event.id),
             "matchedFaqEntryId": matched_faq_entry_id,
+            "servedAsWritten": serve_as_written,
+            "faqSubjectVeto": faq_subject_vetoed,
+            "controllerRoute": controller_route,
             "retrievalEventIds": persisted_retrieval_ids,
             "searchTranslation": english_question,
             "evidenceLinkIds": evidence_link_ids,
@@ -1747,6 +1821,8 @@ class QuestionAnswerView(APIView):
             "llmRejectedAnswer": (generated.get("rejected_answer") if isinstance(locals().get("generated"), dict) else None),
             "llmRejectionReason": (generated.get("rejection_reason") if isinstance(locals().get("generated"), dict) else None),
             "llmDroppedAnswer": dropped_answer,
+            # True when no draft survived the checks next to a block from the schema and the fixed text stands in.
+            "llmFixedTextForRejected": fixed_text_for_rejected,
             # A question not in English: the checked English answer and how its rendering into the question's
             # language went (llm_generator._rendered_answer); None when no rendering was made.
             "llmAnswerRendering": (generated.get("rendering") if isinstance(locals().get("generated"), dict) else None),
@@ -2005,6 +2081,7 @@ class QuestionAnswerStreamView(APIView):
         abstention_reason = None
         generated_example = None
         dropped_answer = None
+        fixed_text_for_rejected = False
         presence = []
         schema_structure = None
         review_required = True
@@ -2042,17 +2119,21 @@ class QuestionAnswerStreamView(APIView):
         faq_match = match_faq(question=question, scope=effective_scope)
         answer_text = ""
 
-        qualifying_faq_match = bool(
-            faq_match
-            and faq_match["confidence"] >= faq_min_confidence
-            and faq_match.get("scope_match", True)
+        qualifying_faq_match, faq_subject_vetoed = _qualify_faq_match(
+            faq_match, faq_min_confidence, question, english_question
         )
 
         # Optional controller model can veto the FAQ route in favour of RAG. Its
         # decision only matters when a qualifying FAQ match exists, so the
         # controller LLM call is skipped entirely otherwise. Any failure falls
-        # back to the current deterministic flow.
-        if qualifying_faq_match and controller_profile == "llm-ready":
+        # back to the current deterministic flow. An entry flagged serve_as_written
+        # is not put to the controller: it never sees the entry, only the question,
+        # and would send a question about the Helpdesk itself to RAG as "novel".
+        if (
+            qualifying_faq_match
+            and not faq_match.get("serve_as_written")
+            and controller_profile == "llm-ready"
+        ):
             try:
                 controller_decision = decide_route_with_controller_llm(
                     question=question,
@@ -2063,7 +2144,20 @@ class QuestionAnswerStreamView(APIView):
             except ControllerLLMError:
                 controller_route = None
 
-        if qualifying_faq_match and controller_route != "rag":
+        serve_as_written = bool(
+            qualifying_faq_match and controller_route != "rag" and faq_match.get("serve_as_written")
+        )
+
+        if serve_as_written:
+            # The entry is marked to be served as written (its facts are not in the index, so a generated answer
+            # would lose them): the stored answer and citations as they are, no retrieval, no model call.
+            mode = QuestionEvent.MODE_FAQ
+            matched_faq_entry_id = faq_match["faq_entry_id"]
+            answer_text = faq_match["answer"]
+            confidence = faq_match["confidence"]
+            review_required = faq_match["review_required"]
+            citations = list(faq_match["citations"])
+        elif qualifying_faq_match and controller_route != "rag":
             # FAQ match identifies the intent and scope. Run retrieval + LLM to
             # produce a grounded answer enriched from actual source evidence.
             # The stored FAQ answer is passed as a directional hint to the LLM.
@@ -2315,6 +2409,12 @@ class QuestionAnswerStreamView(APIView):
                     # The block from the schema is the answer; the text had nothing to add.
                     policy = {"allowed": True, "reason": None, "review_required": False}
                     citations = []
+                    if _no_draft_survived(generated, dropped_answer):
+                        # Every draft was rejected: the block stands, with the fixed text instead of an empty one.
+                        answer_text = in_question_language(
+                            INSUFFICIENT_EVIDENCE_MESSAGE, question=question, english_question=english_question
+                        )
+                        fixed_text_for_rejected = True
                 else:
                     policy = evaluate_policy(answer_text=answer_text, citations=citations)
                 if not policy["allowed"]:
@@ -2428,6 +2528,9 @@ class QuestionAnswerStreamView(APIView):
             "requestId": request_id,
             "questionEventId": str(event.id),
             "matchedFaqEntryId": matched_faq_entry_id,
+            "servedAsWritten": serve_as_written,
+            "faqSubjectVeto": faq_subject_vetoed,
+            "controllerRoute": controller_route,
             "retrievalEventIds": persisted_retrieval_ids,
             "searchTranslation": english_question,
             "evidenceLinkIds": evidence_link_ids,
@@ -2461,6 +2564,8 @@ class QuestionAnswerStreamView(APIView):
             "llmRejectedAnswer": (generated.get("rejected_answer") if isinstance(locals().get("generated"), dict) else None),
             "llmRejectionReason": (generated.get("rejection_reason") if isinstance(locals().get("generated"), dict) else None),
             "llmDroppedAnswer": dropped_answer,
+            # True when no draft survived the checks next to a block from the schema and the fixed text stands in.
+            "llmFixedTextForRejected": fixed_text_for_rejected,
             # A question not in English: the checked English answer and how its rendering into the question's
             # language went (llm_generator._rendered_answer); None when no rendering was made.
             "llmAnswerRendering": (generated.get("rendering") if isinstance(locals().get("generated"), dict) else None),
@@ -3119,6 +3224,7 @@ class SourcesView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        from helpdesk.services import datex_check
         from helpdesk.services.source_refresh import configured_sources
 
         request_id = _request_id(request)
@@ -3126,7 +3232,12 @@ class SourcesView(APIView):
         if forbidden:
             return forbidden
         return Response(
-            {"requestId": request_id, "sources": [_source_payload(source) for source in configured_sources()]},
+            {
+                "requestId": request_id,
+                "sources": [_source_payload(source) for source in configured_sources()],
+                # Sources that are checked for changes but not harvested here (DATEX II).
+                "checks": [datex_check.latest_check()],
+            },
             status=status.HTTP_200_OK,
         )
 

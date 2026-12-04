@@ -368,7 +368,10 @@ def _parse_strength(semantic_query) -> tuple[int, bool]:
     """As api.views._parse_strength: more scopes first, then whether a concept matched."""
     from helpdesk.services.question_parsing import UNKNOWN_CONCEPT_SENTINEL
 
-    return len(semantic_query.candidate_standards), semantic_query.core_concept != UNKNOWN_CONCEPT_SENTINEL
+    return (
+        len(semantic_query.candidate_standards),
+        semantic_query.core_concept != UNKNOWN_CONCEPT_SENTINEL or bool(semantic_query.discovered_standards),
+    )
 
 
 def cheap_check(question: str, english: str | None = None) -> dict:

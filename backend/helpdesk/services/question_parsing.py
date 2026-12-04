@@ -25,6 +25,7 @@ from helpdesk.services.semantic_graph import (
     extract_graph_concepts,
     get_concept_transmodel_ids,
 )
+from helpdesk.services.retrieval_gateway import concept_no_boost_kinds, no_boost_question_concepts
 
 TRANSMODEL_NAMESPACE = "https://transmodel-cen.eu/6.2/"
 UNKNOWN_CONCEPT_SENTINEL = "unknown-concept"
@@ -152,12 +153,31 @@ def is_standard_name(phrase: str) -> bool:
         pattern.fullmatch(phrase) for name, pattern in _STANDARD_KEYWORD_PATTERNS.items() if name not in _NON_STANDARD_SCOPES
     )
 
+def names_standard(text: str) -> bool:
+    """Whether the text names one of the standards ("NeTEx", "DATEX II"), by the keywords the question parser uses.
+
+    "EU legislation" and NAPCORE do not count: they are sources about the standards, and "the NAPCORE
+    Helpdesk" or "the regulation" names no standard.
+    """
+    return any(
+        pattern.search(text or "") for name, pattern in _STANDARD_KEYWORD_PATTERNS.items() if name not in _NON_STANDARD_SCOPES
+    )
+
+
+# The first intent that matches wins. Comparison comes right after normative_status: a question that
+# asks for a difference ("what is X and how does it differ from Y") is a comparison whatever else it asks.
 _INTENT_PATTERNS = {
     "normative_status": [r"\bshall\b", r"\bmust\b", r"\bshould\b", r"\bmay\b"],
+    "comparison": [
+        r"\bcompar(?:e|es|ed|ing|ison|isons)\b",
+        r"\bdiffer(?:s|ed|ing|ence|ences)?\b",
+        r"\bdifferent (?:from|than|to)\b",
+        r"\bvs\b",
+        r"\bversus\b",
+    ],
     "definition": [r"\bwhat is\b", r"\bdefine\b", r"\bmeaning of\b"],
     "location": [r"\bwhere\b", r"\bin which\b", r"\bwhich file\b"],
     "cross_standard_relation": [r"\brelate\b", r"\bcross[- ]standard\b", r"\bbetween\b"],
-    "comparison": [r"\bcompare\b", r"\bdifference\b", r"\bvs\b", r"\bversus\b"],
 }
 
 
@@ -207,10 +227,20 @@ class QuestionParsingService:
         direct_concepts = extract_graph_concepts(normalized, word_variants=True, scope=concept_scope)
         expanded_concepts = expand_graph_concepts(direct_concepts, hops=1)
         all_concepts = direct_concepts | expanded_concepts
+        # A concept whose every matching label is a function word ("from", "with", "is for": relation names of
+        # Transmodel) names nothing in the question. Retrieval already ignores it (no concept boost, kind "stop");
+        # it must not become a core concept either, or it lowers the concept confidence and makes the question
+        # look ambiguous. Standards are still discovered from all the concepts, as before.
+        function_word_concepts = self._function_word_concepts(normalized, direct_concepts)
+        if function_word_concepts:
+            kept = direct_concepts - function_word_concepts
+            core_basis = (kept | expand_graph_concepts(kept, hops=1)) if kept else set()
+        else:
+            core_basis = all_concepts
 
         original_terms = self._extract_original_terms(normalized)
         graphdb_core_concepts = self._anchor_with_graphdb(original_terms)
-        raw_core_concepts = graphdb_core_concepts or self._anchor_candidates_to_concepts(all_concepts)
+        raw_core_concepts = graphdb_core_concepts or self._anchor_candidates_to_concepts(core_basis)
         core_concepts = self._rank_and_cap_core_concepts(raw_core_concepts, normalized)
         core_concept = core_concepts[0] if core_concepts else UNKNOWN_CONCEPT_SENTINEL
         ambiguous_core_concept = len(core_concepts) > 1
@@ -344,6 +374,13 @@ class QuestionParsingService:
         if not requested_scope and intent in {"cross_standard_relation", "comparison"}:
             return 0.85
         return 0.9
+
+    def _function_word_concepts(self, text: str, concept_ids: set[str]) -> set[str]:
+        """The concepts all of whose matching labels hold no search term (retrieval's "stop" kind). Follows
+        RETRIEVAL_CONCEPT_NO_BOOST_MATCHES: with "stop" left out of it, no concept is set aside."""
+        if not concept_ids or "stop" not in concept_no_boost_kinds():
+            return set()
+        return no_boost_question_concepts(text, concept_ids, frozenset({"stop"}))
 
     def _anchor_candidates_to_concepts(self, concept_ids: set[str]) -> list[str]:
         """Resolve recognized glossary concepts to a core-concept identity.
@@ -480,37 +517,74 @@ def _legislation_term_patterns() -> tuple[re.Pattern, re.Pattern, re.Pattern] | 
 
 def _act_identifiers(act) -> set[str]:
     """How a question names an act: its names in parentheses ("MMTIS", "ITS Directive") and its number."""
-    identifiers = set(re.findall(r"\(([^()]*[A-Za-z][^()]*)\)", act.name)) | set(re.findall(r"\d{4}/\d+(?:/E[UC])?", act.name))
+    # Numbers: year first since 2015 ("2017/1926", "2007/2/EC"), number first before ("885/2013").
+    numbers = re.findall(r"\d{4}/\d+(?:/E[UC])?|\b\d{1,4}/(?:19|20)\d\d\b", act.name)
+    identifiers = set(re.findall(r"\(([^()]*[A-Za-z][^()]*)\)", act.name)) | set(numbers)
     identifiers.discard("EU")
     return identifiers
 
 
-def _identifier_pattern(identifiers: set[str]) -> re.Pattern | None:
+def _identifier_source(identifiers: set[str]) -> str | None:
     if not identifiers:
         return None
     alternatives = "|".join(re.escape(i).replace(r"\ ", r"[\s-]?") for i in sorted(identifiers, key=len, reverse=True))
-    return re.compile(rf"(?<![\w/])(?:{alternatives})(?![\w/])", re.IGNORECASE)
+    return rf"(?<![\w/])(?:{alternatives})(?![\w/])"
+
+
+# Hyphens (also the non-breaking U+2011 and U+2010) and spaces separate the words of an act's subject alike.
+_SUBJECT_SEPARATOR = r"[\s\-\u2010\u2011]+"
+
+
+def _act_subject(act) -> str | None:
+    """The act's subject, the words after "on" in its name: "safety-related traffic information" in
+    "Delegated Regulation (EU) No 886/2013 on safety-related traffic information (SRTI)"."""
+    match = re.search(r"\son ([^(),]+?)\s*(?:\(|,|$)", act.name)
+    return match.group(1) if match else None
+
+
+def _subject_source(subject: str | None) -> str | None:
+    """The whole subject phrase, in any case and with any separator between its words, also in the plural."""
+    if not subject:
+        return None
+    words = [w for w in re.split(_SUBJECT_SEPARATOR, subject) if w]
+    return rf"(?<![\w\-\u2010\u2011])(?:{_SUBJECT_SEPARATOR.join(map(re.escape, words))})s?(?![\w\-\u2010\u2011])"
+
+
+def _act_source(act) -> str | None:
+    """How a question names the act: an identifier (_act_identifiers) or the act's whole subject phrase."""
+    sources = [s for s in (_identifier_source(_act_identifiers(act)), _subject_source(_act_subject(act))) if s]
+    return "|".join(sources) or None
 
 
 @lru_cache(maxsize=1)
 def _legislation_identifier_pattern() -> re.Pattern | None:
-    """The indexed acts by their names in parentheses ("MMTIS", "ITS Directive") and numbers ("2017/1926")."""
+    """The indexed acts by their names in parentheses ("MMTIS", "ITS Directive"), numbers ("2017/1926") and
+    subjects ("safety-related traffic information")."""
     from helpdesk.services.regulations import ACTS
 
-    return _identifier_pattern(set().union(*(_act_identifiers(act) for act in ACTS)))
+    sources = [s for s in (_act_source(act) for act in ACTS) if s]
+    return re.compile("|".join(sources), re.IGNORECASE) if sources else None
 
 
 @lru_cache(maxsize=1)
 def _act_patterns() -> tuple[tuple[str, re.Pattern], ...]:
     from helpdesk.services.regulations import ACTS
 
-    patterns = ((act.celex, _identifier_pattern(_act_identifiers(act))) for act in ACTS)
-    return tuple((celex, pattern) for celex, pattern in patterns if pattern)
+    sources = ((act.celex, _act_source(act)) for act in ACTS)
+    return tuple((celex, re.compile(source, re.IGNORECASE)) for celex, source in sources if source)
 
 
 def named_acts(text: str) -> list[str]:
     """CELEX numbers of the indexed acts the question names ("MMTIS" names the consolidated 2017/1926)."""
     return [celex for celex, pattern in _act_patterns() if pattern.search(text or "")]
+
+
+def without_act_names(text: str) -> str:
+    """The question with the words that name an indexed act taken out ("Which metadata does MMTIS require?" ->
+    "Which metadata does require?"): what it asks of the act, not which act."""
+    for _celex, pattern in _act_patterns():
+        text = pattern.sub(" ", text or "")
+    return re.sub(r"\s{2,}", " ", text or "").strip()
 
 
 def names_indexed_act(text: str) -> bool:

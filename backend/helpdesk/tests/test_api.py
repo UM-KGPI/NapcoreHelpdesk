@@ -34,7 +34,9 @@ from rest_framework.test import APIRequestFactory
 from rest_framework.test import APITestCase
 
 from helpdesk.api.exceptions import custom_exception_handler
+from helpdesk.services.semantic_abstention import INSUFFICIENT_EVIDENCE_MESSAGE
 from helpdesk.api.views import (
+    _no_draft_survived,
     _build_file_url,
     _merge_citations_of_same_source,
     _rewrite_source_paths_as_evidence_markers,
@@ -64,6 +66,12 @@ class HelpdeskApiTests(APITestCase):
         openapi_path = Path(__file__).resolve().parents[3] / "api" / "openapi.yaml"
         with open(openapi_path, "r", encoding="utf-8") as handle:
             cls.openapi = yaml.safe_load(handle)
+
+    def setUp(self):
+        super().setUp()
+        # Migration 0025 publishes the Helpdesk licensing FAQs; a published FAQ switches off the seeding of
+        # DEFAULT_FAQS, which these tests rely on. Remove them here so the seed behaves as before.
+        FAQEntry.objects.filter(faq_entry_id__startswith="helpdesk-").delete()
 
     def _token(self, subject: str = "test-user", roles: list[str] | None = None) -> str:
         """Create a short-lived JWT that matches application auth settings."""
@@ -1022,6 +1030,27 @@ class HelpdeskApiTests(APITestCase):
         self.assertEqual(text, "The timetable [E1] lists journeys [E1]. Lines are defined in [E2]. Both [E1].")
         self.assertEqual([(c["chunkId"], c["label"]) for c in merged], [("a", "E1"), ("c", "E2")])
 
+    def test_the_same_path_in_two_repositories_is_two_citations(self):
+        citations = [
+            {"sourcePath": "README.md", "repositoryUrl": "https://github.com/org/NeTEx/blob/aaa/README.md", "label": "E1"},
+            {"sourcePath": "README.md", "repositoryUrl": "https://github.com/org/SIRI/blob/bbb/README.md", "label": "E2"},
+            {"sourcePath": "README.md", "repositoryUrl": "https://github.com/org/NeTEx/blob/aaa/README.md", "label": "E3"},
+        ]
+
+        text, merged = _merge_citations_of_same_source("N [E1] S [E2] N again [E3].", citations)
+
+        self.assertEqual(text, "N [E1] S [E2] N again [E1].")
+        self.assertEqual([c["repositoryUrl"].split("/")[4] for c in merged], ["NeTEx", "SIRI"])
+        self.assertEqual([c["label"] for c in merged], ["E1", "E2"])
+
+    def test_a_citation_without_a_link_is_keyed_by_path_alone(self):
+        citations = [{"sourcePath": "README.md", "label": "E1"}, {"sourcePath": "README.md", "label": "E2"}]
+
+        text, merged = _merge_citations_of_same_source("x [E1] y [E2].", citations)
+
+        self.assertEqual(text, "x [E1] y [E1].")
+        self.assertEqual(len(merged), 1)
+
     def test_distinct_sources_are_left_alone(self):
         citations = [{"sourcePath": "a.xsd", "label": "E1"}, {"sourcePath": "b.xsd", "label": "E2"}]
         self.assertEqual(_merge_citations_of_same_source("x [E1] y [E2].", citations), ("x [E1] y [E2].", citations))
@@ -1384,6 +1413,7 @@ class HelpdeskApiTests(APITestCase):
         self.assert_matches_schema("AnswerResponse", response.data)
         self.assertEqual(response.data["mode"], "rag")
         self.assertEqual(response.data["answer"], "")
+        self.assertFalse(response.data["trace"]["llmFixedTextForRejected"])
         self.assertEqual(response.data["citations"], [])
         self.assertFalse(response.data["abstained"])
         self.assertTrue(response.data["generatedExample"]["valid"])
@@ -1466,9 +1496,39 @@ class HelpdeskApiTests(APITestCase):
                     retrieve_mock, llm_mock, stream_mock, example_mock,
                 )
                 self.assertEqual(answer["mode"], "rag")
-                self.assertEqual(answer["answer"], "")
+                self.assertEqual(answer["answer"], INSUFFICIENT_EVIDENCE_MESSAGE)
+                self.assertTrue(answer["trace"]["llmFixedTextForRejected"])
                 self.assertEqual(answer["citations"], [])
                 self.assertEqual(answer["trace"]["llmDroppedAnswer"], text)
+                self.assertTrue(answer["generatedExample"]["valid"])
+
+    @override_settings(LLM_ENABLED=True)
+    @patch("helpdesk.api.views.generate_netex_example")
+    @patch("helpdesk.api.views.stream_answer_llm")
+    @patch("helpdesk.api.views.generate_answer_llm")
+    @patch("helpdesk.api.views.retrieve_chunks_with_trace")
+    def test_every_draft_refused_next_to_a_valid_example_gives_the_fixed_text_and_keeps_the_example(
+        self, retrieve_mock, llm_mock, stream_mock, example_mock
+    ):
+        """The sentence check refused both drafts (empty text next to an example): never empty prose."""
+        refused = {"answer": "", "confidence": 0.0, "review_required": True, "answer_validated": True,
+                   "evidence_answers_question": True, "rejected_answer": "draft",
+                   "rejection_reason": "file name not in evidence | retry: file name not in evidence",
+                   "sentence_check": {"drafts": [], "outcome": "refused"}}
+        for url_name in ("answer-question", "answer-question-stream"):
+            with self.subTest(url_name):
+                for mock in (retrieve_mock, llm_mock, stream_mock, example_mock):
+                    mock.reset_mock()
+                answer = self._answer_with_example(
+                    url_name, f"req-refused-example-{url_name}", refused,
+                    retrieve_mock, llm_mock, stream_mock, example_mock,
+                )
+                self.assert_matches_schema("AnswerResponse", answer)
+                self.assertEqual(answer["mode"], "rag")
+                self.assertFalse(answer["abstained"])
+                self.assertEqual(answer["answer"], INSUFFICIENT_EVIDENCE_MESSAGE)
+                self.assertEqual(answer["citations"], [])
+                self.assertTrue(answer["trace"]["llmFixedTextForRejected"])
                 self.assertTrue(answer["generatedExample"]["valid"])
 
     @override_settings(LLM_ENABLED=True)
@@ -1493,7 +1553,8 @@ class HelpdeskApiTests(APITestCase):
                 )
                 self.assertEqual(answer["mode"], "rag")
                 self.assertFalse(answer["abstained"])
-                self.assertEqual(answer["answer"], "")
+                self.assertEqual(answer["answer"], INSUFFICIENT_EVIDENCE_MESSAGE)
+                self.assertTrue(answer["trace"]["llmFixedTextForRejected"])
                 self.assertEqual(answer["citations"], [])
                 self.assertEqual(answer["trace"]["llmDroppedAnswer"], "The blocks show seats [E1].")
                 self.assertTrue(answer["generatedExample"]["valid"])
@@ -2493,3 +2554,19 @@ class LackSentenceTests(SimpleTestCase):
             "A stop cannot be booked with the evidence given [E1].",
         ):
             self.assertEqual(_without_lack_sentences(sentence), sentence)
+
+
+class NoDraftSurvivedTests(SimpleTestCase):
+    """Empty text next to a block from the schema: rejected drafts (fixed text) vs nothing to add (stays empty)."""
+
+    def test_refused_by_the_sentence_check(self):
+        self.assertTrue(_no_draft_survived({"answer": "", "sentence_check": {"outcome": "refused"}}, None))
+
+    def test_unvalidated_text_that_was_dropped(self):
+        self.assertTrue(_no_draft_survived({"answer": "x", "answer_validated": False}, "dropped text"))
+
+    def test_nothing_to_add_is_not_a_rejection(self):
+        self.assertFalse(_no_draft_survived({"answer": "", "answer_validated": True, "rejection_reason": None}, None))
+
+    def test_served_draft_with_removed_sentences_is_not_a_rejection(self):
+        self.assertFalse(_no_draft_survived({"answer": "a", "sentence_check": {"outcome": "rewrite with note"}}, None))

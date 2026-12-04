@@ -216,6 +216,60 @@ class QuestionParsingServiceTests(SimpleTestCase):
         self.assertNotIn("show", lowered)
 
 
+class DetectIntentTests(SimpleTestCase):
+    """Intent from the wording alone: no concept lookup, no model."""
+
+    def setUp(self):
+        self.service = QuestionParsingService()
+
+    def intent(self, text):
+        return self.service._detect_intent(self.service._normalize_text(text))
+
+    def test_the_word_family_of_differ_and_compare_is_a_comparison(self):
+        for text in (
+            "How do A and B differ?",
+            "Which one differs from the other?",
+            "These two differed in the last release.",
+            "What are the differences between the two?",
+            "The difference in structure.",
+            "How is A different from B?",
+            "How is A different than B?",
+            "How are A and B compared?",
+            "Is there a comparison of the two?",
+            "A vs B",
+            "A versus B",
+            "Compare A with B.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.intent(text), "comparison")
+
+    def test_a_comparison_wins_over_a_definition_in_the_same_question(self):
+        self.assertEqual(self.intent("What is A and how does it differ from B?"), "comparison")
+        self.assertEqual(self.intent("What is the difference between A and B?"), "comparison")
+        self.assertEqual(self.intent("What is A?"), "definition")
+
+    def test_a_comparison_wins_over_a_relation_or_a_location_wording(self):
+        self.assertEqual(self.intent("How do the two differ, where they relate?"), "comparison")
+        self.assertEqual(self.intent("Where do A and B differ?"), "comparison")
+        self.assertEqual(self.intent("How does A relate to B?"), "cross_standard_relation")
+
+    def test_normative_wording_still_comes_first(self):
+        self.assertEqual(self.intent("Must A and B differ?"), "normative_status")
+
+    def test_a_word_that_only_looks_like_the_family_is_not_a_comparison(self):
+        for text in (
+            "Which different stops does a line serve?",
+            "What is a differential timetable?",
+            "Is a comparable value required here?",
+            "What is a comparator?",
+        ):
+            with self.subTest(text=text):
+                self.assertNotEqual(self.intent(text), "comparison")
+
+    def test_a_question_without_any_pattern_stays_unknown(self):
+        self.assertEqual(self.intent("Show an example of a stop place."), "unknown")
+
+
 class SelectEffectiveScopeTests(SimpleTestCase):
     def _query(self, candidates, ambiguous):
         return SemanticQuery(
@@ -341,3 +395,86 @@ class StandardNameTests(SimpleTestCase):
             self.assertTrue(is_standard_name(name), name)
         for phrase in ("NeTEx line", "line", "XML", "NAPCORE", "regulation", ""):
             self.assertFalse(is_standard_name(phrase), phrase)
+
+
+class FunctionWordConceptTests(SimpleTestCase):
+    """A concept whose every matching label is a function word is not a core concept (no model, no database)."""
+
+    ALIASES = {
+        "transmodel:from.PLACE": {"from"},
+        "transmodel:with.VEHICLE": {"with", "is with"},
+        "netex:Line": {"line"},
+        "netex:Quay": {"quay"},
+    }
+    LEXEMES = {"from": (), "with": (), "is with": (), "line": ("line",), "quay": ("quay",)}
+    TEXT = "What is a line, and how does it differ from a quay with a name?"
+
+    def parse(self, direct, *, no_boost="stop,loose,common"):
+        from helpdesk.services import retrieval_gateway, semantic_graph
+
+        service = QuestionParsingService()
+        service._graphdb_connector = lambda: None
+        with (
+            override_settings(RETRIEVAL_CONCEPT_NO_BOOST_MATCHES=no_boost),
+            patch.object(semantic_graph, "GRAPH_CONCEPT_ALIASES", self.ALIASES),
+            patch.object(retrieval_gateway, "_alias_lexemes", lambda aliases: {a: self.LEXEMES[a] for a in aliases}),
+            patch("helpdesk.services.question_parsing.extract_graph_concepts", return_value=set(direct)),
+            patch("helpdesk.services.question_parsing.expand_graph_concepts", side_effect=lambda ids, hops=1: set(ids)),
+            patch("helpdesk.services.question_parsing.get_concept_transmodel_ids", return_value=set()),
+        ):
+            return service.parse(text=self.TEXT, requested_scope=[])
+
+    def test_function_word_concepts_are_not_core_concepts(self):
+        query = self.parse({"transmodel:from.PLACE", "transmodel:with.VEHICLE", "netex:Line"})
+
+        self.assertEqual(query.core_concepts, ["netex:Line"])
+        self.assertFalse(query.ambiguous_core_concept)
+        self.assertEqual(query.confidence["concept"], 0.95)
+
+    def test_a_question_with_only_function_word_concepts_has_no_core_concept(self):
+        query = self.parse({"transmodel:from.PLACE", "transmodel:with.VEHICLE"})
+
+        self.assertEqual(query.core_concepts, [])
+        self.assertEqual(query.core_concept, "unknown-concept")
+        self.assertEqual(query.confidence["concept"], 0.45)
+
+    def test_real_concepts_stay_ambiguous(self):
+        query = self.parse({"transmodel:from.PLACE", "netex:Line", "netex:Quay"})
+
+        self.assertEqual(sorted(query.core_concepts), ["netex:Line", "netex:Quay"])
+        self.assertTrue(query.ambiguous_core_concept)
+
+    def test_the_setting_decides(self):
+        query = self.parse({"transmodel:from.PLACE", "netex:Line"}, no_boost="loose,common")
+
+        self.assertEqual(len(query.core_concepts), 2)
+        self.assertTrue(query.ambiguous_core_concept)
+
+
+class ParseStrengthTests(SimpleTestCase):
+    """The English rendering is preferred when it recognises more: a discovered standard counts as a match."""
+
+    def query(self, core, discovered):
+        return SemanticQuery(
+            intent="unknown",
+            normativity="unspecified",
+            core_concept=core,
+            core_concepts=[] if core == "unknown-concept" else [core],
+            ambiguous_core_concept=False,
+            candidate_standards=[],
+            original_terms=[],
+            confidence={"intent": 0.6, "concept": 0.45},
+            discovered_standards=discovered,
+        )
+
+    def test_a_discovered_standard_counts_as_a_match(self):
+        from helpdesk.api.views import _parse_strength
+        from helpdesk.services.suggested_questions import _parse_strength as suggested_strength
+
+        for strength in (_parse_strength, suggested_strength):
+            nothing = strength(self.query("unknown-concept", []))
+            hinted = strength(self.query("unknown-concept", ["Transmodel"]))
+            core = strength(self.query("transmodel:LINE", ["Transmodel"]))
+
+            self.assertGreater(hinted, nothing)
+            self.assertEqual(hinted, core)

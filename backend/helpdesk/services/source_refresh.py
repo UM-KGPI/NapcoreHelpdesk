@@ -32,7 +32,9 @@ from django.utils import timezone
 from helpdesk.models import OntologyAssetVersion
 from helpdesk.services.index_builder import index_repository, prune_alias_spellings
 from helpdesk.services.ontology_registry import _content_hash, _extract_version_info
+from helpdesk.services import standard_card
 from helpdesk.services.repository_urls import canonical_repository_url
+from helpdesk.services.standard_card import AboutPointer
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,8 @@ class SourceRepository:
     profile: str  # index profile under helpdesk/index_profiles
     clone_url: str = ""  # where to fetch from; defaults to url (tests use a local path)
     ontology: SourceOntology | None = None
+    # Where the standard's own "about" text is in the checkout (services/standard_card.py).
+    about: tuple[AboutPointer, ...] = ()
 
     @property
     def fetch_url(self) -> str:
@@ -84,13 +88,19 @@ TNITS_ONTOLOGY = SourceOntology(
 )
 
 
+# The overview section of a repository's README, which says what the standard is and how it relates to the others.
+NETEX_ABOUT = (AboutPointer(standard="NeTEx", path="README.md", start=r"^## Overview", doc_type="readme"),)
+SIRI_ABOUT = (AboutPointer(standard="SIRI", path="README.md", start=r"^## Overview", doc_type="readme"),)
+OPRA_ABOUT = (AboutPointer(standard="OpRa", path="README.md", start=r"^### Overview", doc_type="readme"),)
+
+
 def configured_sources() -> list[SourceRepository]:
     """The repositories the knowledge base is built from."""
 
     return [
-        SourceRepository("NeTEx", settings.SEED_REPO_NETEX, "netex"),
-        SourceRepository("SIRI", settings.SEED_REPO_SIRI, "siri"),
-        SourceRepository("OpRa", settings.SEED_REPO_OPRA, "opra"),
+        SourceRepository("NeTEx", settings.SEED_REPO_NETEX, "netex", about=NETEX_ABOUT),
+        SourceRepository("SIRI", settings.SEED_REPO_SIRI, "siri", about=SIRI_ABOUT),
+        SourceRepository("OpRa", settings.SEED_REPO_OPRA, "opra", about=OPRA_ABOUT),
         SourceRepository(
             "mobilityDCAT-AP",
             settings.SEED_REPO_MOBILITYDCAT_AP,
@@ -214,6 +224,8 @@ def refresh_source(
     )
     # After a successful index of the canonical URL, drop copies stored under an old spelling.
     alias_chunks_removed = prune_alias_spellings(canonical_repository_url(source.url))
+    # The standard's own overview, cut from the checkout just fetched (a missing heading is logged, never raised).
+    cards = standard_card.build_for_checkout(source.about, path, repository_url=canonical_repository_url(source.url), commit_sha=sha)
     # The index ran first: a failed graph upload still leaves the text searchable, and the row fails.
     ontology = load_source_ontology(source.ontology, path, force=full) if source.ontology else None
     return {
@@ -227,6 +239,7 @@ def refresh_source(
         "updated_chunks": stats.updated_chunks,
         "deleted_chunks": stats.deleted_chunks,
         "alias_chunks_removed": alias_chunks_removed,
+        "standard_cards": cards,
         "ontology": ontology,
     }
 

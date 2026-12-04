@@ -1705,6 +1705,22 @@ components:
           type: string
         matchedFaqEntryId:
           type: [string, "null"]
+        servedAsWritten:
+          type: boolean
+          description: >-
+            True when the matched FAQ entry is marked to be served as written: the stored answer and citations
+            were returned as they are, without retrieval or a model call. False otherwise.
+        faqSubjectVeto:
+          type: boolean
+          description: >-
+            True when a FAQ entry marked to be served as written matched but was not used: the entry is about the
+            Helpdesk itself and the question names a standard. The question took the normal path. False otherwise.
+        controllerRoute:
+          type: [string, "null"]
+          description: >-
+            The route the controller model chose for a matched FAQ entry ("faq" or "rag"). Null when the controller
+            was not asked: no qualifying FAQ match, the controller is off, the matched entry is served as written,
+            or the controller call failed.
         retrievalEventIds:
           type: array
           items:
@@ -1824,6 +1840,11 @@ components:
           description: The last retrieval call's duration per stage, in milliseconds.
           additionalProperties:
             type: number
+        llmFixedTextForRejected:
+          type: boolean
+          description: >-
+            True when no draft of the answer text survived the checks next to a block from the schema and the
+            fixed insufficient-evidence text stands in for the text; false otherwise.
         llmDroppedAnswer:
           type: [string, "null"]
           description: >-
@@ -2640,7 +2661,7 @@ components:
               format: date-time
     SourcesResponse:
       type: object
-      required: [requestId, sources]
+      required: [requestId, sources, checks]
       properties:
         requestId:
           type: string
@@ -2648,6 +2669,33 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/HarvestSource'
+        checks:
+          type: array
+          description: Sources checked nightly for changes but not harvested from the editor (DATEX II).
+          items:
+            $ref: '#/components/schemas/SourceCheck'
+    SourceCheck:
+      type: object
+      required: [name, portalUrl, version, lastCheckedAt, result, summary, note]
+      properties:
+        name:
+          type: string
+        portalUrl:
+          type: string
+          format: uri
+        version:
+          type: string
+          description: The release the stored files are pinned to.
+        lastCheckedAt:
+          type: [string, "null"]
+          format: date-time
+        result:
+          type: [string, "null"]
+          enum: [unchanged, changed, failed, null]
+        summary:
+          type: [string, "null"]
+        note:
+          type: string
     EditorUser:
       type: object
       required: [id, githubLogin, name, avatarUrl, roles, isActive, signedInOnce, invitedBy, lastLoginAt, createdAt]

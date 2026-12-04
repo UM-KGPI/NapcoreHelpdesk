@@ -93,6 +93,17 @@ class Command(BaseCommand):
         except ValueError as exc:
             raise CommandError(str(exc)) from exc
 
+        # The standard's own overview, when this is the checkout of a configured repository.
+        from helpdesk.services import standard_card
+        from helpdesk.services.repository_urls import canonical_repository_url
+        from helpdesk.services.source_refresh import configured_sources
+
+        for source in configured_sources():
+            if source.about and canonical_repository_url(source.url) == canonical_repository_url(repo_url):
+                standard_card.build_for_checkout(
+                    source.about, repo_path, repository_url=canonical_repository_url(repo_url), commit_sha=standard_card.checkout_commit(repo_path)
+                )
+
         # Emit summary lines so pipeline runners can capture run metrics from stdout.
         self.stdout.write(self.style.SUCCESS("Index build completed."))
         self.stdout.write(f"repo_url={repo_url}")

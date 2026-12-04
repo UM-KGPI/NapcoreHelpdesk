@@ -12,7 +12,8 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from rest_framework.test import APITestCase
 
-from helpdesk.models import OntologyAssetVersion, SourceChunk
+from helpdesk.models import IndexRunMetric, OntologyAssetVersion, SourceChunk
+from helpdesk.services import datex
 from helpdesk.services.embeddings import build_text_embedding
 from helpdesk.services.index_builder import infer_scope, load_profile_rules, split_html
 from helpdesk.services.question_parsing import parse_question_to_semantic_query
@@ -107,6 +108,12 @@ class SplitHtmlTests(SimpleTestCase):
 
 
 class MobilityDcatSourceTests(SimpleTestCase):
+    def setUp(self):
+        # The parse looks up which labels are function words in the database; these tests need no database.
+        patcher = patch("helpdesk.services.retrieval_gateway._alias_lexemes", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_it_is_a_configured_source_with_its_own_ontology(self):
         source = find_source("mobilitydcat-ap")
         self.assertIsNotNone(source)
@@ -253,6 +260,21 @@ class HarvestApiTests(APITestCase):
         self.assertEqual((row["indexedChunks"], row["indexedCommit"]), (1, "c" * 40))
         self.assertEqual((row["ontology"]["version"], row["ontology"]["lastLoadedAt"]), ("3.0.0", None))
         self.assertIsNone(rows["NeTEx"]["ontology"])
+        # DATEX II is listed apart: checked nightly, never harvested here, so the harvest rows stay as they were.
+        self.assertEqual(len(response.json()["checks"]), 1)
+        check = response.json()["checks"][0]
+        self.assertEqual((check["name"], check["version"], check["lastCheckedAt"], check["result"]), ("DATEX II", "3.7", None, None))
+
+    def test_sources_show_the_last_datex_check(self):
+        IndexRunMetric.objects.create(
+            repository_url=datex.PORTAL, repository_path=datex.SITEMAP_URL, profile="datex", mode="check", status="changed",
+            scanned_files=204, error_message="2 pages added\n  page added: https://docs.datex2.eu/v3.7/x/",
+        )
+        response = self.client.get(reverse("admin-sources"), **self._headers(["admin"]))
+        self.assert_matches_schema("SourcesResponse", response.json())
+        check = response.json()["checks"][0]
+        self.assertEqual((check["result"], check["summary"]), ("changed", "2 pages added"))
+        self.assertTrue(check["lastCheckedAt"])
 
     def test_harvest_is_queued_for_a_configured_source_only(self):
         with patch("helpdesk.tasks.harvest_source.delay", return_value=SimpleNamespace(id="job-1")) as delay:
@@ -293,6 +315,12 @@ TNITS_URL = "https://github.com/ERTICO-TN-ITS/TN-ITS-Open"
 
 class TnItsSourceTests(SimpleTestCase):
     """TN-ITS (CEN/TS 17268, DATEX II Part 14) is a harvested source with its own opt-in scope."""
+
+    def setUp(self):
+        # The parse looks up which labels are function words in the database; these tests need no database.
+        patcher = patch("helpdesk.services.retrieval_gateway._alias_lexemes", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_it_is_a_configured_source(self):
         source = find_source("TN-ITS")

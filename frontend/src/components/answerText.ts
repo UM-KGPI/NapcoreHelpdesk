@@ -3,7 +3,7 @@
  * contains), for "Copy answer" and "Export chat": the same content the page shows, so those two actions
  * cover the blocks too.
  */
-import { citationDisplayName, citationMarker } from "../citationLabels";
+import { citationDisplayName, citationMarker, sourceListHeading } from "../citationLabels";
 import { exampleTitle, placeText, unlinkedObjectsText, validityNote } from "./GeneratedExample";
 import type { AnswerResponse, GeneratedExample, SchemaStructure } from "../types";
 
@@ -83,7 +83,7 @@ export function copiedAnswerText(text: string, answer?: AnswerResponse | null): 
   }
   const citations = answer?.citations ?? [];
   if (citations.length > 0) {
-    lines.push("", "Evidence list:");
+    lines.push("", `${sourceListHeading(answer)}:`);
     citations.forEach((citation, index) => {
       lines.push(`- ${citationMarker(citation, index)} ${citationDisplayName(citation)} | ${citation.sourcePath} | ${citation.repositoryUrl}`);
     });

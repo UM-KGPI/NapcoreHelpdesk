@@ -29,6 +29,20 @@ describe("AnswerDetail (editor console)", () => {
     expect(screen.getByRole("link", { name: "MMTIS Art. 4" })).toBeTruthy();
   });
 
+  it("names the sources of a refusal as searched passages, not as evidence", () => {
+    render(
+      <AnswerDetail
+        detail={{
+          mode: "abstain",
+          answer: "The sources do not answer this question.",
+          citations: [{ label: "E1", sourcePath: path, repositoryUrl: "https://example.org/a", chunkId: "c1" }],
+        }}
+      />,
+    );
+    expect(screen.getByText("Passages that were searched")).toBeTruthy();
+    expect(screen.queryByText("Evidence list")).toBeNull();
+  });
+
   it("says so when no valid example could be generated", () => {
     render(<AnswerDetail detail={{ answer: "Text.", citations: [], generatedExample: { valid: false, attempts: 3 } }} />);
     expect(screen.getByText(/No NeTEx example valid against the schema could be generated/)).toBeTruthy();

@@ -13,6 +13,7 @@ Created: 2026-10-18  |  Modified: 2026-10-18
 
 from __future__ import annotations
 
+from functools import lru_cache
 from urllib.parse import urlparse
 
 
@@ -49,3 +50,18 @@ def canonical_repository_url(raw_url: str) -> str:
 
     normalized = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
     return REPOSITORY_ALIASES.get(normalized.lower(), normalized)
+
+
+@lru_cache(maxsize=512)
+def _canonical_or_empty(repository_url: str) -> str:
+    return canonical_repository_url(repository_url) if repository_url else ""
+
+
+def file_key(repository_url: str | None, source_path: str | None) -> tuple[str, str]:
+    """The file a piece belongs to: its repository (canonical spelling) and its path inside it.
+
+    The same relative path in two repositories (README.md) is two files. The index stores a plain repository URL,
+    some sources a /blob/<ref>/ form; both give the same key. With no repository known the key is the path alone,
+    with an empty first part, so such rows still group as before.
+    """
+    return (_canonical_or_empty(str(repository_url or "")), str(source_path or ""))

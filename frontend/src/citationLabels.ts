@@ -18,6 +18,27 @@ export function citationMarker(citation: CitationLike, index: number): string {
   return EVIDENCE_LABEL_PATTERN.test(label) ? `[${label}]` : `[E${index + 1}]`;
 }
 
+interface AnswerKind {
+  mode?: string;
+  abstained?: boolean;
+}
+
+/** True when the answer is a refusal: its sources were searched but did not support an answer. */
+export function isRefusal(answer: AnswerKind | null | undefined): boolean {
+  return Boolean(answer && (answer.abstained || answer.mode === "abstain"));
+}
+
+/**
+ * Heading of the source list. A refusal still lists the passages the search found, but they are not
+ * evidence for the text, so they are named for what they are.
+ */
+export function sourceListHeading(answer: AnswerKind | null | undefined): string {
+  return isRefusal(answer) ? "Passages that were searched" : "Evidence list";
+}
+
+/** The line under the heading on a refusal. */
+export const REFUSAL_SOURCES_NOTE = "They did not support an answer to this question.";
+
 /** Human-readable name for a citation entry (never the E# marker itself). */
 export function citationDisplayName(citation: CitationLike): string {
   if (citation.title) {

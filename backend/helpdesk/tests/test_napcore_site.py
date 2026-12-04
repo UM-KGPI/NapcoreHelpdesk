@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from django.test import SimpleTestCase, TestCase, override_settings
 
@@ -104,7 +105,9 @@ class IndexSiteTests(TestCase):
 
 class ScopeTests(SimpleTestCase):
     def scope(self, question):
-        return parse_question_to_semantic_query(question).candidate_standards
+        # The parse looks up which labels are function words in the database; this test needs no database.
+        with patch("helpdesk.services.retrieval_gateway._alias_lexemes", return_value={}):
+            return parse_question_to_semantic_query(question).candidate_standards
 
     def test_napcore_questions_get_the_napcore_scope(self):
         self.assertIn("NAPCORE", self.scope("What is NAPCORE?"))

@@ -34,6 +34,7 @@ from helpdesk.models import IndexedSourceFile, SourceChunk
 from helpdesk.services.embeddings import build_text_embeddings_batch
 from helpdesk.services.service_status import mark_embedding
 from helpdesk.services.index_builder import build_chunk_embedding_text, build_content_hash
+from helpdesk.services.standard_card import AboutPointer, build_for_snapshots
 
 SCOPE = "NAPCORE"
 DOC_TYPE = "napcore"
@@ -353,6 +354,21 @@ def _embed(texts: list[str]) -> list[list[float]]:
     return vectors
 
 
+# The section of the multimodal-data page that says what Transmodel is (services/standard_card.py).
+ABOUT = (AboutPointer(standard="Transmodel", path="multimodal-data.md", start=r"^Multimodal data model$", end=r"^https?://\S+$"),)
+
+
+def build_about_cards(text_dir: Path = TEXT_DIR) -> dict[str, str]:
+    """The cards of ABOUT, cut from the stored pages, citing the page as its passages do."""
+
+    def identify(header: str) -> tuple[str, str, str]:
+        url = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)["url"]
+        modified = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line).get("modified", "")
+        return url, _source_path(url), modified or "napcore.eu"
+
+    return build_for_snapshots(ABOUT, text_dir, identify)
+
+
 def index_site(text_dir: Path = TEXT_DIR, report=None) -> dict[str, int]:
     """Index every snapshot whose text changed; remove the chunks of documents no longer present.
 
@@ -425,6 +441,7 @@ def index_site(text_dir: Path = TEXT_DIR, report=None) -> dict[str, int]:
     counts["removed"] = stale.values("repository_url").distinct().count()
     stale.delete()
     IndexedSourceFile.objects.filter(commit_sha="napcore.eu").exclude(repository_url__in=present_urls).delete()
+    build_about_cards(text_dir)
     return counts
 
 

@@ -454,8 +454,8 @@ def citation_title(source_path: str) -> str:
 
 def is_path_block(chunk: dict) -> bool:
     """An evidence block added after the passages and numbered after them: a path block, or a class card added after
-    an ontology definition block (services/class_card.py). A card that took a record's place is a passage."""
-    return bool(chunk.get("semanticPath") or chunk.get("classCardAdded"))
+    an ontology definition block (services/class_card.py), or a standard card (services/standard_card.py). A card that took a record's place is a passage."""
+    return bool(chunk.get("semanticPath") or chunk.get("classCardAdded") or chunk.get("standardCard"))
 
 
 def prompt_window(chunks: list[dict], max_chunks: int) -> list[dict]:

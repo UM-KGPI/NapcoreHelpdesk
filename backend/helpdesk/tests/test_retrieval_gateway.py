@@ -135,6 +135,35 @@ class RetrievalGatewayTests(TestCase):
         self.assertEqual([c["chunkId"] for c in _apply_source_path_cap(plain, 1)], ["piece-1", "other"])
         self.assertEqual(len(_apply_source_path_cap(ranked, 0)), 5)
 
+    def test_source_path_cap_counts_a_file_per_repository(self):
+        from helpdesk.services.retrieval_gateway import _apply_source_path_cap
+
+        def cand(cid, repository, path="README.md"):
+            return {"chunkId": cid, "repositoryUrl": repository, "sourcePath": path, "docType": "guide"}
+
+        ranked = [
+            cand("a-1", "https://github.com/org/A"),
+            cand("b-1", "https://github.com/org/B"),
+            cand("a-2", "https://github.com/org/A"),
+            cand("b-2", "https://github.com/org/B"),
+            cand("none-1", ""),
+            cand("none-2", ""),
+        ]
+        # one piece of each repository's file; rows with no repository still group by path alone
+        self.assertEqual([c["chunkId"] for c in _apply_source_path_cap(ranked, 1)], ["a-1", "b-1", "none-1"])
+
+    def test_source_path_cap_gives_one_file_two_spellings_of_its_repository(self):
+        from helpdesk.services.retrieval_gateway import _apply_source_path_cap
+
+        def cand(cid, repository):
+            return {"chunkId": cid, "repositoryUrl": repository, "sourcePath": "examples/a.xml", "docType": "example"}
+
+        ranked = [
+            cand("plain", "https://github.com/TransmodelEcosystem/SIRI"),
+            cand("blob", "https://github.com/SIRI-CEN/SIRI/blob/abc123/examples/a.xml"),
+        ]
+        self.assertEqual([c["chunkId"] for c in _apply_source_path_cap(ranked, 1)], ["plain"])
+
     def test_preselect_base_limit_keeps_a_floor_for_vector_and_lexical_candidates(self):
         from helpdesk.services.retrieval_gateway import _preselect_base_limit
 
@@ -669,6 +698,21 @@ class NamedExampleTests(TestCase):
         self.assertEqual([c["chunkId"] for c in found], ["c-record", "m-record"])
         self.assertTrue(all(c["score"] == 0.9 for c in found))
 
+    def test_the_same_path_in_two_repositories_gives_one_chunk_each(self):
+        from helpdesk.models import SourceChunk
+        from helpdesk.services.embeddings import build_text_embedding
+        from helpdesk.services.retrieval_gateway import _named_example_candidates
+
+        self._chunk("src/examples/example-complete.ttl", "c-record", "dcat:CatalogRecord")
+        text = "<urn:o-record> a CatalogRecord ."
+        SourceChunk.objects.create(
+            repository_url="https://github.com/other/Other", commit_sha="abc", source_path="src/examples/example-complete.ttl",
+            chunk_id="o-record", label="x", heading="dcat:CatalogRecord", text=text, standards_scope=["mobilityDCAT-AP"],
+            doc_type="example", embedding_vector=build_text_embedding(text),
+        )
+        found = _named_example_candidates("Can you show an example of a mobilityDCAT-AP catalogue record?", ["mobilityDCAT-AP"], score=0.9)
+        self.assertEqual(sorted(c["chunkId"] for c in found), ["c-record", "o-record"])
+
     def test_nothing_without_a_named_type_scope_or_example_chunk(self):
         from helpdesk.services.retrieval_gateway import _named_example_candidates
 
@@ -851,12 +895,13 @@ class GraphCandidateAliasBoundTests(TestCase):
 
         retrieval_gateway._ALIAS_MATCH_CACHE.clear()
 
-    def _chunk(self, path: str, chunk_id: str, scope=("NeTEx",), quality: float = 0.9):
+    def _chunk(self, path: str, chunk_id: str, scope=("NeTEx",), quality: float = 0.9,
+               repository: str = "https://github.com/TransmodelEcosystem/NeTEx"):
         from helpdesk.models import SourceChunk
         from helpdesk.services.embeddings import build_text_embedding
 
         return SourceChunk.objects.create(
-            repository_url="https://github.com/TransmodelEcosystem/NeTEx",
+            repository_url=repository,
             commit_sha="abc",
             source_path=path,
             chunk_id=chunk_id,
@@ -929,6 +974,33 @@ class GraphCandidateAliasBoundTests(TestCase):
         ]
         self.assertTrue(path_searches)
         self.assertFalse([sql for sql in path_searches if "ORDER BY" in sql and "LIMIT" in sql])
+
+    @override_settings(GRAPH_ALIAS_MAX_CHUNKS=0, GRAPH_CANDIDATE_SCAN_LIMIT=10, GRAPH_CANDIDATES_PER_FILE=1)
+    def test_the_same_path_in_two_repositories_is_two_files_in_the_scan_and_the_cut(self):
+        siri = "https://github.com/TransmodelEcosystem/SIRI"
+        # the same path in two repositories: with the path alone they share the per-file cut (1) and the scan's 8 rows
+        for idx in range(3):
+            self._chunk("examples/fares/fare_zone.xml", f"n-{idx}", quality=0.9)
+            self._chunk("examples/fares/fare_zone.xml", f"s-{idx}", quality=0.8, repository=siri)
+
+        found = self._candidates({"netex:FareZone": {"fare_zone"}})
+
+        self.assertEqual(sorted(c.repository_url for c in found), sorted(["https://github.com/TransmodelEcosystem/NeTEx", siri]))
+
+    @override_settings(GRAPH_ALIAS_MAX_CHUNKS=0, GRAPH_CANDIDATE_SCAN_LIMIT=10, GRAPH_CANDIDATES_PER_FILE=4)
+    def test_the_scan_row_limit_of_a_file_is_per_repository(self):
+        from helpdesk.services import retrieval_gateway
+
+        siri = "https://github.com/TransmodelEcosystem/SIRI"
+        per = retrieval_gateway._SCAN_ROWS_PER_FILE
+        for idx in range(per):
+            self._chunk("examples/fares/fare_zone.xml", f"n-{idx}", quality=0.9)
+        self._chunk("examples/fares/fare_zone.xml", "s-0", quality=0.5, repository=siri)
+
+        found = self._candidates({"netex:FareZone": {"fare_zone"}})
+
+        # the NeTEx file fills its own 8 rows; the SIRI file's row is not counted against them
+        self.assertIn("s-0", [c.chunk_id for c in found])
 
     def test_one_query_per_alias_and_none_once_cached(self):
         # All aliases OR-ed into one query made prod's planner scan the whole table (1.3 s).
@@ -1175,6 +1247,21 @@ class PreselectByFileTests(SimpleTestCase):
                           + [(20, "f1.xml", 0.5, 1.0), (21, "g.xml", 0.4, 0.9), (22, "h.xml", 0.3, 0.8)])
         self.assertEqual(self._select(pool, budget=8, per_file=1, count_files=False, reserve=8),
                          {1, 2, 3, 4, 5, 6, 21, 22})
+
+    def test_the_same_path_in_two_repositories_is_two_files(self):
+        from types import SimpleNamespace
+
+        def row(i, repository, path, sim):
+            return SimpleNamespace(id=i, repository_url=repository, source_path=path, vector_similarity=sim,
+                                   lexical_rank=0.0, quality_score=0.5)
+
+        pool = [row(1, "https://github.com/org/A", "README.md", 0.9), row(2, "https://github.com/org/A", "README.md", 0.8),
+                row(3, "https://github.com/org/B", "README.md", 0.7), row(4, "https://github.com/org/C", "x.xsd", 0.6)]
+        # one piece per file, two files: the README of B is its own file and is taken before x.xsd
+        self.assertEqual(self._select(pool, budget=2, per_file=1, count_files=True), {1, 3})
+        # a row with no repository is the path alone, as before
+        plain = self._pool([(1, "README.md", 0.9), (2, "README.md", 0.8), (3, "x.xsd", 0.6)])
+        self.assertEqual(self._select(plain, budget=2, per_file=1, count_files=True), {1, 3})
 
     def test_rows_without_a_path_are_files_of_their_own(self):
         pool = self._pool([(1, "", 0.9), (2, "", 0.8), (3, "a.xml", 0.7)])
@@ -1573,3 +1660,88 @@ class NoBoostCommonOwnNamePathTests(NoBoostConceptPathTests):
     test_scope_handling_is_unchanged = None
     test_a_question_without_such_a_concept_is_served_as_before = None
     test_repeated_calls_give_the_same_order = None
+
+
+class NamedActOrderTests(TestCase):
+    """The passages of an act the question names are ordered among themselves by the question without the act's
+    name: every passage starts with that name, so the question as asked is near all of them alike (#746)."""
+
+    CELEX = "32013R0886"
+
+    @staticmethod
+    def _vector(first: float) -> list[float]:
+        vector = [0.0] * 1536
+        vector[0], vector[1] = first, (1.0 - first * first) ** 0.5
+        return vector
+
+    def setUp(self):
+        from django.db import connection
+
+        from helpdesk.models import SourceChunk
+        from helpdesk.services import retrieval_gateway
+
+        if connection.vendor != "postgresql" or not retrieval_gateway.HAS_NATIVE_PGVECTOR:
+            self.skipTest("needs PostgreSQL with pgvector")
+
+        def chunk(path: str, first: float, similarity: float, scope: str = "EU legislation"):
+            row = SourceChunk.objects.create(
+                repository_url="", commit_sha="abc", source_path=path, chunk_id=f"n-{path}", text=path,
+                standards_scope=[scope], embedding_vector=self._vector(first),
+            )
+            row.vector_similarity = similarity  # as the pool query annotates it
+            return row
+
+        # By the question as asked the recital is nearest; by the question without the act's name the article, by
+        # enough to lead on the two together.
+        self.recital = chunk(f"{self.CELEX}#rct_7", 0.1, 0.88)
+        self.overview = chunk(f"{self.CELEX}#art_1", 0.5, 0.87)
+        self.article = chunk(f"{self.CELEX}#art_7", 0.95, 0.86)
+        self.other = chunk("32013R0885#art_4", 0.99, 0.85)
+        self.pool = [self.recital, self.overview, self.article, self.other]
+
+    def _order(self, question: str, **flags):
+        from helpdesk.services import retrieval_gateway
+
+        with override_settings(**flags), patch.object(
+            retrieval_gateway, "build_text_embedding", return_value=self._vector(1.0)
+        ) as embed, patch("helpdesk.services.question_parsing.named_acts", return_value=[self.CELEX]):
+            changed = retrieval_gateway._order_named_act_passages(question, self.pool, lambda text: text)
+        return changed, embed
+
+    def test_the_act_passages_take_the_places_in_the_order_of_the_question_without_the_name(self):
+        changed, embed = self._order("Where do I find safety-related traffic information and in which data format?")
+
+        self.assertEqual(changed, 2)
+        self.assertEqual(embed.call_args.args[0], "Where do I find and in which data format?")
+        self.assertEqual(
+            [(self.article.vector_similarity, self.overview.vector_similarity, self.recital.vector_similarity)],
+            [(0.88, 0.87, 0.86)],
+        )
+        self.assertEqual(self.other.vector_similarity, 0.85)  # another act keeps its place
+
+    def test_the_question_as_asked_still_counts(self):
+        # The article is only a little nearer than the recital without the name: the recital, nearer as asked,
+        # stays ahead of it.
+        self.article.embedding_vector = self._vector(0.11)
+        self.article.save()
+
+        changed, _embed = self._order("Where do I find safety-related traffic information and in which data format?")
+
+        self.assertEqual(changed, 2)
+        self.assertEqual(
+            [(self.overview.vector_similarity, self.recital.vector_similarity, self.article.vector_similarity)],
+            [(0.88, 0.87, 0.86)],
+        )
+
+    def test_a_question_about_the_act_as_a_whole_keeps_the_order(self):
+        changed, embed = self._order("What is the SRTI?")
+
+        self.assertEqual(changed, 0)
+        embed.assert_not_called()
+        self.assertEqual(self.recital.vector_similarity, 0.88)
+
+    def test_the_setting_turns_it_off(self):
+        changed, embed = self._order("Where do I find SRTI data and in which format?", RETRIEVAL_NAMED_ACT_ORDER=False)
+
+        self.assertEqual(changed, 0)
+        embed.assert_not_called()
